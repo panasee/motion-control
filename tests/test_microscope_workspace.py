@@ -319,6 +319,13 @@ class MicroscopeWorkspaceTests(unittest.TestCase):
         window.exposure_box.setValue(123.45)
         window.gain_box.setValue(2.3)
         window.motion_speed_box.setValue(0.432)
+        window.motion.axis_speeds[2].setValue(0.023)
+        window.motion.axis_speeds[5].setValue(0.005)
+        window.motion.transport.setCurrentIndex(1)
+        window.motion.host.setText("192.168.2.25")
+        window.motion.port.setValue(9000)
+        window.motion.serial.setCurrentText("COM8")
+        window.motion.baud.setCurrentText("57600")
         window.set_edge_detection_parameters({"max_dimension": 1440, "threshold": 18,
                                               "min_area_percent": 0.003, "simplification": 0.25})
         window.set_white_balance([1.123456, 0.8, 1.4])
@@ -350,6 +357,10 @@ assert not window._settings_load_failed
 assert window.exposure_box.value() == 123.45
 assert window.gain_box.value() == 2.3
 assert window.motion_speed_box.value() == 0.432
+assert [box.value() for box in window.motion.axis_speeds] == [.432, .432, .023, .432, .432, .005]
+assert window.motion.connection_settings() == {"transport": 1, "host": "192.168.2.25",
+                                               "port": 9000, "serial": "COM8", "baud": "57600"}
+assert not window.motion.connected
 assert window.edge_detection_parameters() == {"max_dimension": 1440, "threshold": 18,
                                                "min_area_percent": 0.003, "simplification": 0.25}
 assert window.wb_gains.tolist() == [1.123456, 0.8, 1.4]
@@ -405,6 +416,22 @@ assert window.microns_per_pixel == 0.25
             restored.close()
             restored.deleteLater()
 
+    def test_legacy_settings_initialize_axes_from_shared_speed(self):
+        settings = self.window.settings_snapshot()
+        settings["motion_speed"] = .321
+        del settings["motion_connection"]
+        del settings["motion_axis_speeds"]
+        self.settings_path.write_text(json.dumps(settings), encoding="utf-8")
+        restored = MicroscopeWindow()
+        try:
+            self.assertFalse(restored._settings_load_failed)
+            self.assertEqual([box.value() for box in restored.motion.axis_speeds], [.321] * 6)
+            self.assertEqual(restored.motion.host.text(), "192.168.0.7")
+            self.assertFalse(restored.motion.connected)
+        finally:
+            restored.close()
+            restored.deleteLater()
+
     def test_corrupt_or_invalid_settings_report_error_without_overwriting_file(self):
         valid = self.window.settings_snapshot()
         bad_gain = dict(valid, gain=-1)
@@ -415,8 +442,15 @@ assert window.microns_per_pixel == 0.25
             dict(valid["edge_detection"], min_area_percent=0),
             dict(valid["edge_detection"], threshold=True),
         )]
+        bad_motion = [dict(valid, motion_axis_speeds=value) for value in (
+            None, [.1] * 5, [.1] * 5 + [float("nan")], [.1] * 5 + [3],
+        )] + [dict(valid, motion_connection=value) for value in (
+            None, {}, dict(valid["motion_connection"], port=0),
+            dict(valid["motion_connection"], transport=True),
+            dict(valid["motion_connection"], baud="invalid"),
+        )]
         for content in ["{bad json", json.dumps(bad_gain), json.dumps(bad_bool), json.dumps(bad_wb),
-                        *(json.dumps(value) for value in bad_edge)]:
+                        *(json.dumps(value) for value in bad_edge + bad_motion)]:
             with self.subTest(content=content):
                 self.settings_path.write_text(content, encoding="utf-8")
                 with patch("microscope_workspace.QMessageBox.critical") as warning:

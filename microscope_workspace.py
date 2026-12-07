@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsItem, QGraphicsPathItem,
     QGraphicsScene, QGraphicsSimpleTextItem, QGroupBox, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QPushButton, QScrollArea, QSlider, QTabWidget, QTableWidget,
+    QPushButton, QScrollArea, QSlider, QSpinBox, QTabWidget, QTableWidget,
     QTableWidgetItem, QToolBar, QVBoxLayout, QWidget, QWidgetAction,
 )
 
@@ -527,6 +527,8 @@ class MicroscopeWindow(QMainWindow):
             "version": 1,
             "exposure_ms": self.exposure_box.value(), "gain": self.gain_box.value(),
             "motion_speed": self.motion_speed_box.value(),
+            "motion_connection": self.motion.connection_settings(),
+            "motion_axis_speeds": [box.value() for box in self.motion.axis_speeds],
             "white_balance": self.wb_gains.tolist(), "microns_per_pixel": self.microns_per_pixel,
             "device_tab": self.device_tabs.currentIndex(), "result_tab": self.result_tabs.currentIndex(),
             "profile_source": self.profile_source.currentIndex(),
@@ -551,6 +553,23 @@ class MicroscopeWindow(QMainWindow):
         for key, box in [("exposure_ms", self.exposure_box), ("gain", self.gain_box),
                          ("motion_speed", self.motion_speed_box)]:
             number(data[key], box.minimum(), box.maximum())
+        # Legacy settings only stored a shared speed; initialize all axes from it.
+        axis_speeds = data.get("motion_axis_speeds", [data["motion_speed"]] * 6)
+        if not isinstance(axis_speeds, list) or len(axis_speeds) != 6:
+            raise ValueError("点动速度必须包含六个轴的数值。")
+        for value in axis_speeds:
+            number(value, self.motion.speed.minimum(), self.motion.speed.maximum())
+        connection = data.get("motion_connection", self.motion.connection_settings())
+        if not isinstance(connection, dict):
+            raise ValueError("控制台连接参数格式无效。")
+        if type(connection.get("transport")) is not int or connection["transport"] not in (0, 1):
+            raise ValueError("控制台连接方式无效。")
+        if any(not isinstance(connection.get(key), str) for key in ("host", "serial", "baud")):
+            raise ValueError("控制台地址、串口或波特率格式无效。")
+        if type(connection.get("port")) is not int or not 1 <= connection["port"] <= 65535:
+            raise ValueError("TCP 端口必须为 1–65535 的整数。")
+        if self.motion.baud.findText(connection["baud"]) < 0:
+            raise ValueError("控制台波特率无效。")
         gains = data["white_balance"]
         if not isinstance(gains, list) or len(gains) != 3:
             raise ValueError("白平衡必须包含 R/G/B 三个增益。")
@@ -584,6 +603,9 @@ class MicroscopeWindow(QMainWindow):
         self.exposure_box.setValue(data["exposure_ms"])
         self.gain_box.setValue(data["gain"])
         self.motion_speed_box.setValue(data["motion_speed"])
+        self.motion.restore_connection_settings(connection)
+        for box, value in zip(self.motion.axis_speeds, axis_speeds):
+            box.setValue(value)
         self.wb_gains = np.asarray(gains, dtype=float)
         for box, gain in zip(self.wb_boxes, gains):
             box.blockSignals(True)
@@ -627,7 +649,7 @@ class MicroscopeWindow(QMainWindow):
             event.ignore()
             return
         # Commit text still being edited before reading the spin-box values.
-        for box in self.findChildren(QDoubleSpinBox):
+        for box in self.findChildren(QDoubleSpinBox) + self.findChildren(QSpinBox):
             box.interpretText()
         try:
             self.save_settings()
@@ -847,6 +869,9 @@ class MicroscopeWindow(QMainWindow):
                 self.camera_error = data
                 self.statusBar().showMessage(data)
             elif event == "ready":
+                if self.camera_closing or self.camera_state == "disconnecting":
+                    continue
+                start_preview = self.camera_state == "connecting"
                 self.camera_settings = data
                 # Readback, not the old UI preset, is authoritative on connection.
                 for name, box in (("exposure_ms", self.exposure_box), ("gain", self.gain_box)):
@@ -863,6 +888,8 @@ class MicroscopeWindow(QMainWindow):
                 self.camera_readback.setText(f"设备 {data['device']['serial']} · {exposure_mode}\n"
                                             f"读回 {data['exposure_ms']:g} ms / {data['gain']:g} ×")
                 self.set_camera_state("idle")
+                if start_preview:
+                    self.start_camera_acquisition("preview")
             elif event in ("idle", "captured"):
                 self.set_camera_state("idle")
             elif event in ("streaming", "capturing", "disconnected"):

@@ -6,8 +6,21 @@ from math import isfinite
 from threading import Event
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QHBoxLayout,
+from PyQt6.QtWidgets import (QComboBox, QDoubleSpinBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
                              QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget)
+
+
+SPEED_PRESETS = (0.001, 0.003, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 1.5, 2)
+
+
+def speed_box():
+    box = QDoubleSpinBox()
+    box.setDecimals(3)
+    box.setRange(.001, 2.)
+    box.setValue(.1)
+    box.setSingleStep(.001)
+    box.setKeyboardTracking(False)
+    return box
 
 
 def create_driver():
@@ -34,6 +47,9 @@ class MotionConsole(QWidget):
         self.homing = Event()
         self.completed.connect(self.finish, Qt.ConnectionType.QueuedConnection)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        connection_group = QGroupBox("Onway 连接")
+        connection_layout = QVBoxLayout(connection_group)
         form = QFormLayout()
         self.transport = QComboBox()
         self.transport.addItems(["TCP/IP", "串口"])
@@ -60,35 +76,58 @@ class MotionConsole(QWidget):
                 form.setRowVisible(field, index == 1)
         self.transport.currentIndexChanged.connect(show_transport)
         show_transport(0)
-        layout.addLayout(form)
+        connection_layout.addLayout(form)
         self.connection = QPushButton("连接 Onway")
         self.connection.clicked.connect(self.toggle)
-        layout.addWidget(self.connection)
+        connection_layout.addWidget(self.connection)
         self.status = QLabel("未连接")
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-        self.speed = QDoubleSpinBox()
-        self.speed.setDecimals(3)
-        self.speed.setRange(.001, 2.)
-        self.speed.setValue(.1)
-        self.speed.setSingleStep(.001)
+        connection_layout.addWidget(self.status)
+        layout.addWidget(connection_group)
+        motion_group = QGroupBox("六轴点动")
+        motion_layout = QVBoxLayout(motion_group)
+        self.speed = speed_box()
         self.speed.setSuffix(" mm/s")
-        form.addRow("点动速度", self.speed)
+        self.speed_preset = QComboBox()
+        self.speed_preset.addItems([f"{value:g}" for value in SPEED_PRESETS])
+        self.speed_preset.setPlaceholderText("自定义")
+        self.speed_preset.setCurrentIndex(SPEED_PRESETS.index(self.speed.value()))
+        self.speed_preset.setToolTip("常用点动速度（mm/s），选择后应用到全部轴")
+        speed_row = QHBoxLayout()
+        speed_row.addWidget(QLabel("总速度"))
+        speed_row.addWidget(self.speed, 1)
+        speed_row.addWidget(self.speed_preset)
+        motion_layout.addLayout(speed_row)
+        hint = QLabel("修改总速度覆盖全部轴；各轴可单独调整。\n按住 − / ＋ 点动，松开停止。")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        motion_layout.addWidget(hint)
         grid = QGridLayout()
-        self.positions, self.jogs = [], []
+        grid.setHorizontalSpacing(5)
+        for col, title in enumerate(("轴", "位置", "速度 mm/s", "−", "＋")):
+            grid.addWidget(QLabel(title), 0, col)
+        self.positions, self.jogs, self.axis_speeds = [], [], []
         for axis, name in enumerate("XYZABC"):
-            grid.addWidget(QLabel(name), axis, 0)
+            row_index = axis + 1
+            grid.addWidget(QLabel(name), row_index, 0)
             value = QLabel("—")
             self.positions.append(value)
-            grid.addWidget(value, axis, 1)
-            for col, sign in enumerate((-1, 1), 2):
+            grid.addWidget(value, row_index, 1)
+            axis_speed = speed_box()
+            axis_speed.setToolTip(f"{name} 轴点动速度（mm/s），下次按住点动时使用")
+            self.axis_speeds.append(axis_speed)
+            grid.addWidget(axis_speed, row_index, 2)
+            for col, sign in enumerate((-1, 1), 3):
                 button = QPushButton("−" if sign < 0 else "＋")
-                button.setToolTip("按住点动，松开停止")
+                button.setFixedWidth(32)
+                button.setToolTip(f"{name} 轴{'负' if sign < 0 else '正'}向：按住点动，松开停止")
                 button.pressed.connect(lambda a=axis, s=sign: self.press(a, s))
                 button.released.connect(lambda a=axis: self.release(a))
                 self.jogs.append(button)
-                grid.addWidget(button, axis, col)
-        layout.addLayout(grid)
+                grid.addWidget(button, row_index, col)
+        self.speed.valueChanged.connect(self.apply_global_speed)
+        self.speed_preset.activated.connect(self.select_speed_preset)
+        motion_layout.addLayout(grid)
         row = QHBoxLayout()
         self.home = QPushButton("六轴回零")
         self.record = QPushButton("记录位置")
@@ -98,7 +137,8 @@ class MotionConsole(QWidget):
         self.stop.clicked.connect(self.stop_all)
         for button in (self.home, self.record, self.stop):
             row.addWidget(button)
-        layout.addLayout(row)
+        motion_layout.addLayout(row)
+        layout.addWidget(motion_group)
         layout.addStretch()
         for button in [*self.jogs, self.home, self.record, self.stop]:
             button.setProperty("hardware_command", True)
@@ -106,6 +146,30 @@ class MotionConsole(QWidget):
         self.timer.setInterval(300)
         self.timer.timeout.connect(self.poll)
         self.controls()
+
+    def apply_global_speed(self, value):
+        for box in self.axis_speeds:
+            box.setValue(value)
+        self.speed_preset.setCurrentIndex(
+            SPEED_PRESETS.index(value) if value in SPEED_PRESETS else -1)
+
+    def select_speed_preset(self, index):
+        value = SPEED_PRESETS[index]
+        self.speed.setValue(value)
+        # Reselecting the current preset also resets individually edited axes.
+        self.apply_global_speed(value)
+
+    def connection_settings(self):
+        return {"transport": self.transport.currentIndex(), "host": self.host.text(),
+                "port": self.port.value(), "serial": self.serial.currentText(),
+                "baud": self.baud.currentText()}
+
+    def restore_connection_settings(self, settings):
+        self.transport.setCurrentIndex(settings["transport"])
+        self.host.setText(settings["host"])
+        self.port.setValue(settings["port"])
+        self.serial.setCurrentText(settings["serial"])
+        self.baud.setCurrentText(settings["baud"])
 
     def refresh_ports(self):
         from serial.tools import list_ports
@@ -148,7 +212,8 @@ class MotionConsole(QWidget):
             valid = Event()
             valid.set()
             self.held = axis, valid
-            self.submit("jog", axis, sign * self.speed.value(), valid)
+            self.axis_speeds[axis].interpretText()
+            self.submit("jog", axis, sign * self.axis_speeds[axis].value(), valid)
 
     def release(self, axis):
         if self.held and axis == self.held[0]:

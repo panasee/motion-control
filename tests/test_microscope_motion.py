@@ -97,6 +97,35 @@ def test_failed_connection_or_read_never_enables_motion(console):
     assert driver.disconnect.call_count == 2
 
 
+def test_speed_presets_global_override_and_axis_specific_jog(console):
+    page, driver = console
+    assert [page.speed_preset.itemText(i) for i in range(page.speed_preset.count())] == [
+        "0.001", "0.003", "0.005", "0.01", "0.05", "0.1", "0.5", "1", "1.5", "2"]
+    page.speed_preset.activated.emit(page.speed_preset.findText("0.5"))
+    assert page.speed.value() == .5
+    assert [box.value() for box in page.axis_speeds] == [.5] * 6
+    page.axis_speeds[2].setValue(.023)
+    assert page.speed.value() == .5
+    assert [box.value() for box in page.axis_speeds] == [.5, .5, .023, .5, .5, .5]
+    page.connection.click()
+    until(lambda: page.connected)
+    for axis, sign, speed in ((2, -1, .023), (0, 1, .5)):
+        button = page.jogs[2 * axis + (sign > 0)]
+        QTest.mousePress(button, Qt.MouseButton.LeftButton)
+        until(lambda: not page.pending)
+        driver.move_at_speed.assert_called_with(axis, sign * speed, 50.)
+        QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+        until(lambda: not page.pending)
+    page.speed_preset.activated.emit(page.speed_preset.findText("0.5"))
+    assert [box.value() for box in page.axis_speeds] == [.5] * 6
+    page.axis_speeds[5].setValue(.02)
+    page.speed.setValue(.432)
+    assert [box.value() for box in page.axis_speeds] == [.432] * 6
+    assert page.speed_preset.currentIndex() == -1
+    page.connection.click()
+    until(lambda: not page.connected)
+
+
 def test_release_during_pending_read_cannot_start_a_late_jog(console):
     page, driver = console
     page.connection.click()

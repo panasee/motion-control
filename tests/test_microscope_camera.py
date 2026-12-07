@@ -161,9 +161,12 @@ def window(app, tmp_path):
     app.processEvents()
 
 
-def connect(window, app):
+def connect(window, app, *, preview=False):
     window.camera_connect.click()
-    wait_until(lambda: window.camera_state == "idle", app)
+    wait_until(lambda: window.camera_state == "streaming" and window.camera_frame_metadata is not None, app)
+    if not preview:
+        window.camera_preview.click()
+        wait_until(lambda: window.camera_state == "idle", app)
 
 
 def capture(window, backend, app):
@@ -171,6 +174,48 @@ def capture(window, backend, app):
     window.camera_capture.click()
     wait_until(lambda: window.camera_state == "idle" and window.camera_frame_metadata is not None
                and window.camera_frame_metadata["frame_no"] > previous, app)
+
+
+def test_connection_auto_previews_but_stopping_and_configuring_stay_idle(window, app):
+    win, backend = window
+    connect(win, app, preview=True)
+    assert win.camera_preview.text() == "停止预览"
+    assert win.image_state.snapshot_png() is not None
+    win.camera_preview.click()
+    wait_until(lambda: win.camera_state == "idle", app)
+    win.exposure_box.setValue(35)
+    win.camera_apply.click()
+    wait_until(lambda: win.camera_state == "idle", app)
+    assert win.camera_settings["exposure_ms"] == 35
+    starts = sum(call[0] == "start" for call in backend.calls)
+    assert starts == 1
+    for _ in range(5):
+        app.processEvents()
+        time.sleep(.02)
+    assert win.camera_state == "idle"
+
+
+@pytest.mark.parametrize("failure", ["open", "start"])
+def test_auto_preview_failure_releases_camera(window, app, failure):
+    win, backend = window
+    backend.fail = failure
+    win.camera_connect.click()
+    wait_until(lambda: win.camera_state == "disconnected", app)
+    assert f"fake {failure} failure" in win.camera_error
+    assert backend.calls[-1][0] == "close"
+    assert win.image_state.snapshot_png() is None
+    assert win.camera_connect.isEnabled()
+
+
+def test_late_ready_during_disconnect_cannot_restart_preview(window, app):
+    win, backend = window
+    win.set_camera_state("disconnecting")
+    win.camera_session.events.put(("ready", backend.settings))
+    with patch.object(win.camera_session, "request") as request:
+        win.poll_camera()
+    request.assert_not_called()
+    assert win.camera_state == "disconnecting"
+    win.set_camera_state("disconnected")
 
 
 def test_ui_explicit_connect_and_live_preserves_annotations_and_view(window, app):
@@ -290,7 +335,7 @@ def test_current_image_api_uses_raw_camera_frame_and_clears_on_source_or_connect
     try:
         unavailable()
         connect(win, app)
-        unavailable()  # Connecting alone does not acquire an image.
+        assert win.image_state.snapshot_png() is not None  # Auto-preview publishes a fresh frame.
         capture(win, backend, app)
         win.set_white_balance([2, 1, 1])
         win.add_annotation("line", [QPointF(2, 2), QPointF(30, 20)])
@@ -310,7 +355,9 @@ def test_current_image_api_uses_raw_camera_frame_and_clears_on_source_or_connect
         unavailable()  # Invalid immediately, even before SDK cleanup completes.
         wait_until(lambda: win.camera_state == "disconnected", app)
         unavailable()
+        previous = win.camera_frame_metadata["frame_no"]
         connect(win, app)
-        unavailable()  # Old image must not reappear on reconnect.
+        assert win.camera_frame_metadata["frame_no"] > previous
+        assert win.image_state.snapshot_png() is not None
     finally:
         server.stop()
