@@ -16,7 +16,7 @@ import numpy as np
 from PyQt6.QtCore import QByteArray, QIODevice, QPointF, QRectF, QSaveFile, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QAction, QActionGroup, QBrush, QColor, QIcon, QImage, QImageReader,
-    QPainter, QPainterPath, QPainterPathStroker, QPalette, QPen, QPixmap, QPolygonF,
+    QPainter, QPainterPath, QPainterPathStroker, QPalette, QPen, QPixmap, QPolygonF, QTransform,
 )
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDockWidget,
@@ -534,6 +534,7 @@ class MicroscopeWindow(QMainWindow):
         return {
             "version": 1,
             "exposure_ms": self.exposure_box.value(), "gain": self.gain_box.value(),
+            "camera_fast_preview": self.camera_fast_preview.isChecked(),
             "motion_speed": self.motion_speed_box.value(),
             "motion_connection": self.motion.connection_settings(),
             "motion_axis_speeds": [box.value() for box in self.motion.axis_speeds],
@@ -562,6 +563,9 @@ class MicroscopeWindow(QMainWindow):
                          ("motion_speed", self.motion_speed_box)]:
             number(data[key], box.minimum(), box.maximum())
         # Legacy settings only stored a shared speed; initialize all axes from it.
+        fast_preview = data.get("camera_fast_preview", False)
+        if type(fast_preview) is not bool:
+            raise ValueError("快速预览设置无效。")
         axis_speeds = data.get("motion_axis_speeds", [data["motion_speed"]] * 6)
         if not isinstance(axis_speeds, list) or len(axis_speeds) != 6:
             raise ValueError("点动速度必须包含六个轴的数值。")
@@ -610,6 +614,7 @@ class MicroscopeWindow(QMainWindow):
             raise ValueError("窗口布局数据无效。")
         self.exposure_box.setValue(data["exposure_ms"])
         self.gain_box.setValue(data["gain"])
+        self.camera_fast_preview.setChecked(fast_preview)
         self.motion_speed_box.setValue(data["motion_speed"])
         self.motion.restore_connection_settings(connection)
         for box, value in zip(self.motion.axis_speeds, axis_speeds):
@@ -744,6 +749,13 @@ class MicroscopeWindow(QMainWindow):
         self.camera_mode.addItem("平均采样 1440 × 1024", 3)
         form.addRow("采样", self.camera_mode)
         layout.addLayout(form)
+        self.camera_fast_preview = QCheckBox("快速预览（平均采样预览，全幅拍摄）")
+        self.camera_fast_preview.setToolTip(
+            "参考 NIS-Elements Fast/Quality 模式：实时预览使用 2×2 平均采样（更高帧率），"
+            "拍摄单帧自动切回全幅并保持当前视野比例。"
+        )
+        self.camera_fast_preview.toggled.connect(self.toggle_fast_preview)
+        layout.addWidget(self.camera_fast_preview)
         self.camera_apply = QPushButton("应用参数（手动曝光）")
         self.camera_apply.setEnabled(False)
         self.camera_apply.clicked.connect(self.apply_camera_settings)
@@ -822,9 +834,43 @@ class MicroscopeWindow(QMainWindow):
         self.camera_preview.setText("停止预览" if live else "实时预览")
         self.camera_capture.setEnabled(idle or live)
         self.camera_apply.setEnabled(idle or live)
-        for control in (self.exposure_box, self.gain_box, self.camera_mode):
-            control.setEnabled(idle or live or disconnected)
+        controls_enabled = idle or live or disconnected
+        self.camera_fast_preview.setEnabled(controls_enabled)
+        for control in (self.exposure_box, self.gain_box):
+            control.setEnabled(controls_enabled)
+        self.camera_mode.setEnabled(controls_enabled and not self.camera_fast_preview.isChecked())
         self.camera_save.setEnabled(self.camera_frame_metadata is not None and (idle or disconnected))
+
+    def _acquisition_mode(self, command):
+        if not self.camera_settings:
+            return None
+        available = {m["id"] for m in self.camera_settings.get("modes", ())}
+        if self.camera_fast_preview.isChecked():
+            preferred = 3 if command == "preview" else 1
+            if preferred in available:
+                return preferred
+        return self.camera_settings["mode"]
+
+    def toggle_fast_preview(self, checked):
+        controls_enabled = self.camera_state in ("idle", "streaming", "disconnected")
+        self.camera_mode.setEnabled(controls_enabled and not checked)
+        if not checked or self.camera_state != "streaming" or not self.camera_settings:
+            return
+        target = self._acquisition_mode("preview")
+        if target is None or target == self.camera_settings["mode"]:
+            return
+        if (self.annotations and
+                QMessageBox.question(self, "更换采样模式", "新图像将清除标记并使旧标定失效，是否继续？",
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes):
+            self.camera_fast_preview.blockSignals(True)
+            self.camera_fast_preview.setChecked(False)
+            self.camera_fast_preview.blockSignals(False)
+            self.camera_mode.setEnabled(controls_enabled)
+            return
+        self.set_camera_state("configuring")
+        self.camera_session.request("configure", exposure_ms=self.camera_settings["exposure_ms"],
+                                    gain=self.camera_settings["gain"], mode=target, resume=True)
 
     def toggle_camera_connection(self):
         if self.camera_session.alive:
@@ -840,7 +886,10 @@ class MicroscopeWindow(QMainWindow):
             return
         self.exposure_box.interpretText()
         self.gain_box.interpretText()
-        mode = self.camera_mode.currentData()
+        if self.camera_fast_preview.isChecked() and self.camera_settings:
+            mode = self._acquisition_mode("preview") if self.camera_state == "streaming" else self.camera_settings["mode"]
+        else:
+            mode = self.camera_mode.currentData()
         if (self.camera_settings and mode != self.camera_settings["mode"] and self.annotations and
                 QMessageBox.question(self, "更换采样模式", "新图像将清除标记并使旧标定失效，是否继续？",
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -863,14 +912,16 @@ class MicroscopeWindow(QMainWindow):
         if not self.camera_settings or self.camera_state not in allowed:
             return
         settings = self.camera_settings
-        key = (settings["device"]["serial"], settings["mode"])
+        target_mode = self._acquisition_mode(command)
+        key = (settings["device"]["serial"], target_mode)
         if self._camera_source_key != key and self.annotations:
             if QMessageBox.question(self, "切换到相机图像", "新图像将清除标记并使旧标定失效，是否继续？",
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
         self.set_camera_state("capturing" if command == "capture" else "configuring")
-        self.camera_session.request(command)
+        request_kwargs = {"mode": target_mode} if target_mode != settings["mode"] else {}
+        self.camera_session.request(command, **request_kwargs)
 
     def _schedule_camera_update(self):
         with self._camera_update_lock:
@@ -943,9 +994,29 @@ class MicroscopeWindow(QMainWindow):
         image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format.Format_RGB888).copy()
         key = (meta["device_serial"], meta["mode"])
         if self._camera_source_key != key or self.image.size() != image.size():
+            # Modes 1 (full) and 3 (2x2 average) cover the same sensor FOV; preserve
+            # on-screen zoom and framing center when switching between them.
+            preserve_fov = (
+                self._camera_source_key is not None
+                and self._camera_source_key[0] == meta["device_serial"]
+                and self._camera_source_key[1] in (1, 3)
+                and meta["mode"] in (1, 3)
+                and self.image.width() > 0
+                and self.image.height() > 0
+            )
+            if preserve_fov:
+                old_w, old_h = self.image.width(), self.image.height()
+                old_transform = QTransform(self.view.transform())
+                old_center = self.view.mapToScene(self.view.viewport().rect().center())
             self.set_calibration(None)
             self.load_image(image, "Nikon DS-Fi3", source_rgb=rgb)
             self._camera_source_key = key
+            if preserve_fov:
+                compensated = QTransform(old_transform)
+                compensated.scale(old_w / width, old_h / height)
+                self.view.setTransform(compensated)
+                self.view.centerOn(QPointF(old_center.x() * width / old_w, old_center.y() * height / old_h))
+                self.view.zoom_changed.emit(self.view.transform().m11())
         else:
             # Keep graphics item, view transform, selection and annotation nodes.
             self.image = image

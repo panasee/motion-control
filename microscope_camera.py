@@ -156,12 +156,22 @@ class CameraSession:
                             deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
                             self._emit("streaming", None)
                     elif command in ("preview", "capture"):
+                        target_mode = values.get("mode")
                         backend.stop()
+                        streaming = single = False
                         self.clear_frame()
-                        backend.start()
-                        streaming, single = True, command == "capture"
-                        deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
-                        self._emit("capturing" if single else "streaming", None)
+                        if target_mode is not None and settings["mode"] != target_mode:
+                            settings = backend.configure(
+                                exposure_ms=settings["exposure_ms"],
+                                gain=settings["gain"],
+                                mode=target_mode,
+                            )
+                            self._emit("ready", settings)
+                        if not self._stop.is_set() and not self._disconnect.is_set():
+                            backend.start()
+                            streaming, single = True, command == "capture"
+                            deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
+                            self._emit("capturing" if single else "streaming", None)
                     if streaming:
                         poller = getattr(backend, "poll_latest", None) if not single else None
                         frame = poller() if poller is not None else backend.poll()

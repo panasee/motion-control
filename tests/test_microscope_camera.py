@@ -434,3 +434,44 @@ def test_live_apply_resumes_preview_and_capture_works_directly_from_preview(wind
                and win.camera_frame_metadata["frame_no"] > before, app)
     assert not backend.active
     assert win.camera_save.isEnabled()
+
+
+def test_fast_preview_uses_binned_live_full_capture_and_compensates_zoom(window, app):
+    win, backend = window
+    win.camera_fast_preview.setChecked(True)
+    assert not win.camera_mode.isEnabled()
+
+    # Connect auto-previews in 2x2 average mode (mode=3, 60x40).
+    win.camera_connect.click()
+    wait_until(lambda: win.camera_state == "streaming"
+               and win.camera_frame_metadata is not None
+               and win.camera_frame_metadata["mode"] == 3, app)
+    assert (win.image.width(), win.image.height()) == (60, 40)
+
+    # Zoom in during live preview, then capture full resolution (mode=1, 120x80).
+    win.view.scale(2.0, 2.0)
+    zoom_binned = win.view.transform().m11()
+    win.camera_capture.click()
+    wait_until(lambda: win.camera_state == "idle"
+               and win.camera_frame_metadata["mode"] == 1, app)
+    assert (win.image.width(), win.image.height()) == (120, 80)
+    assert win.view.transform().m11() == pytest.approx(zoom_binned * 0.5, rel=1e-3)
+
+    # Starting preview switches back to mode=3 and compensates zoom back.
+    win.camera_preview.click()
+    wait_until(lambda: win.camera_state == "streaming"
+               and win.camera_frame_metadata["mode"] == 3, app)
+    assert (win.image.width(), win.image.height()) == (60, 40)
+    assert win.view.transform().m11() == pytest.approx(zoom_binned, rel=1e-3)
+
+    # Disabling fast preview re-enables manual mode switching; re-enabling during
+    # mode=1 streaming switches back to mode=3 immediately.
+    win.camera_fast_preview.setChecked(False)
+    assert win.camera_mode.isEnabled()
+    win.camera_mode.setCurrentIndex(win.camera_mode.findData(1))
+    win.camera_apply.click()
+    wait_until(lambda: win.camera_state == "streaming"
+               and win.camera_frame_metadata["mode"] == 1, app)
+    win.camera_fast_preview.setChecked(True)
+    wait_until(lambda: win.camera_state == "streaming"
+               and win.camera_frame_metadata["mode"] == 3, app)
