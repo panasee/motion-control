@@ -10,6 +10,7 @@ import os
 from math import hypot, isfinite
 from pathlib import Path
 from queue import Empty
+from threading import Lock
 import numpy as np
 
 from PyQt6.QtCore import QByteArray, QIODevice, QPointF, QRectF, QSaveFile, QSize, Qt, QTimer, pyqtSignal
@@ -400,6 +401,8 @@ def tool_icon(tool):
 class MicroscopeWindow(QMainWindow):
     """Microscope-owned top-level window; SDK loads only on explicit connection."""
 
+    _camera_updated = pyqtSignal()
+
     @staticmethod
     def default_settings_path():
         return application_settings_path()
@@ -414,7 +417,10 @@ class MicroscopeWindow(QMainWindow):
         self._settings_load_failed = False
         self.stack_designer = None
         self.image_state = image_state if image_state is not None else CameraImageState()
-        self.camera_session = CameraSession(camera_factory)
+        self._camera_update_lock = Lock()
+        self._camera_update_pending = False
+        self._camera_updated.connect(self._handle_camera_update, Qt.ConnectionType.QueuedConnection)
+        self.camera_session = CameraSession(camera_factory, on_update=self._schedule_camera_update)
         self.camera_state = "disconnected"
         self.camera_settings = None
         self.camera_error = ""
@@ -505,7 +511,9 @@ class MicroscopeWindow(QMainWindow):
         self.motion.status_changed.connect(lambda state: self.motion_status.setText(f"Onway {state}"))
         self.motion.ready_to_close.connect(self.close)
         self.camera_timer = QTimer(self)
-        self.camera_timer.setInterval(67)
+        # Frames/events wake the UI immediately via _camera_updated; keep a
+        # low-frequency fallback timer for shutdown/test edge cases.
+        self.camera_timer.setInterval(100)
         self.camera_timer.timeout.connect(self.poll_camera)
         self.camera_timer.start()
         self.view.cursor_moved.connect(self.update_cursor)
@@ -858,6 +866,25 @@ class MicroscopeWindow(QMainWindow):
         self.set_camera_state("capturing" if command == "capture" else "configuring")
         self.camera_session.request(command)
 
+    def _schedule_camera_update(self):
+        with self._camera_update_lock:
+            if self._camera_update_pending:
+                return
+            self._camera_update_pending = True
+        try:
+            self._camera_updated.emit()
+        except RuntimeError:
+            pass
+
+    def _handle_camera_update(self):
+        with self._camera_update_lock:
+            self._camera_update_pending = False
+        self.poll_camera()
+
+    def _has_selected_profile(self):
+        item = self.selected_annotation()
+        return item is not None and item.kind in ("line", "profile")
+
     def poll_camera(self):
         while True:
             try:
@@ -911,13 +938,14 @@ class MicroscopeWindow(QMainWindow):
         key = (meta["device_serial"], meta["mode"])
         if self._camera_source_key != key or self.image.size() != image.size():
             self.set_calibration(None)
-            self.load_image(image, "Nikon DS-Fi3")
+            self.load_image(image, "Nikon DS-Fi3", source_rgb=rgb)
             self._camera_source_key = key
         else:
             # Keep graphics item, view transform, selection and annotation nodes.
             self.image = image
             self.source_rgb = rgb
-            self.set_white_balance(self.wb_gains)
+            self._refresh_display_image(update_controls=False,
+                                        update_profile=self._has_selected_profile())
         self.camera_frame_metadata = meta.copy()
         if self.camera_state not in ("connecting", "disconnecting", "disconnected") and not self.camera_error:
             self.image_state.publish(image, meta)
@@ -1256,7 +1284,7 @@ class MicroscopeWindow(QMainWindow):
             return
         self.load_image(image, Path(path).name)
 
-    def load_image(self, image, name):
+    def load_image(self, image, name, *, source_rgb=None):
         if image.isNull():
             raise ValueError("图像为空。")
         self.image_state.clear()
@@ -1268,16 +1296,16 @@ class MicroscopeWindow(QMainWindow):
         self.annotations.clear()
         self.scene.clear()
         self.scene.blockSignals(False)
-        self.image = image.copy()
+        self.image = QImage(image) if source_rgb is not None else image.copy()
         self.image.setDevicePixelRatio(1)
-        self.source_rgb = image_rgb8(self.image)
-        self.balanced_rgb = self.source_rgb.copy()
-        self.display_image = self.image.copy()
+        self.source_rgb = source_rgb if source_rgb is not None else image_rgb8(self.image)
+        self.balanced_rgb = self.source_rgb
+        self.display_image = QImage(self.image)
         self.wb_group.setEnabled(True)
-        self.image_item = self.scene.addPixmap(QPixmap.fromImage(self.image))
+        self.image_item = self.scene.addPixmap(QPixmap())
         self.image_item.setZValue(-100)
         self.image_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-        self.set_white_balance(self.wb_gains)
+        self._refresh_display_image(update_controls=True, update_profile=False)
         self.view.image_rect = QRectF(0, 0, image.width(), image.height())
         self.scene.setSceneRect(self.view.image_rect)
         self.image_title.setText(f"  {name}    |    {image.width()} × {image.height()} px")
@@ -1380,26 +1408,36 @@ class MicroscopeWindow(QMainWindow):
                                        f"  {microns_per_pixel:g} µm / px  ")
         self.refresh_measurements()
 
-    def set_white_balance(self, gains):
-        if self.source_rgb is None:
-            raise ValueError("请先打开图像。")
-        # Identity white balance needs no per-pixel allocation on every live frame.
-        balanced = (self.source_rgb if np.array_equal(np.asarray(gains), np.ones(3))
-                    else balance_rgb8(self.source_rgb, gains))
-        self.wb_gains = np.asarray(gains, dtype=float).copy()
-        self.balanced_rgb = balanced
-        if np.array_equal(self.wb_gains, np.ones(3)):
-            self.display_image = self.image.copy()
+    def _refresh_display_image(self, *, update_controls=True, update_profile=True):
+        identity = np.array_equal(self.wb_gains, np.ones(3))
+        if identity:
+            self.balanced_rgb = self.source_rgb
+            # Implicit sharing avoids a full-frame deep copy on every live frame.
+            self.display_image = QImage(self.image)
         else:
+            balanced = balance_rgb8(self.source_rgb, self.wb_gains)
+            self.balanced_rgb = balanced
             height, width, _ = balanced.shape
             self.display_image = QImage(balanced.data, width, height, balanced.strides[0],
                                         QImage.Format.Format_RGB888).copy()
         self.image_item.setPixmap(QPixmap.fromImage(self.display_image))
-        for box, gain in zip(self.wb_boxes, self.wb_gains):
-            box.blockSignals(True)
-            box.setValue(float(gain))
-            box.blockSignals(False)
-        self.update_rgb_profile()
+        if update_controls:
+            for box, gain in zip(self.wb_boxes, self.wb_gains):
+                box.blockSignals(True)
+                box.setValue(float(gain))
+                box.blockSignals(False)
+        if update_profile:
+            self.update_rgb_profile()
+
+    def set_white_balance(self, gains):
+        if self.source_rgb is None:
+            raise ValueError("请先打开图像。")
+        gains = np.asarray(gains, dtype=float)
+        if not np.array_equal(gains, np.ones(3)):
+            # Validate gains explicitly even when updating cached values.
+            balance_rgb8(np.empty((0, 0, 3), dtype=np.uint8), gains)
+        self.wb_gains = gains.copy()
+        self._refresh_display_image(update_controls=True, update_profile=True)
 
     def manual_white_balance(self, *_):
         self.set_white_balance([box.value() for box in self.wb_boxes])

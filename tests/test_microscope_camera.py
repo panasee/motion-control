@@ -361,3 +361,20 @@ def test_current_image_api_uses_raw_camera_frame_and_clears_on_source_or_connect
         assert win.image_state.snapshot_png() is not None
     finally:
         server.stop()
+
+
+def test_event_driven_camera_updates_without_timer_and_skips_unselected_profile(window, app):
+    win, backend = window
+    win.camera_timer.stop()
+    connect(win, app, preview=True)
+    first_no = win.camera_frame_metadata["frame_no"]
+    with patch.object(win, "update_rgb_profile", wraps=win.update_rgb_profile) as profile_update:
+        wait_until(lambda: win.camera_frame_metadata["frame_no"] >= first_no + 5, app)
+        assert profile_update.call_count == 0
+    win.add_annotation("profile", [QPointF(2, 2), QPointF(30, 20)])
+    with patch.object(win, "update_rgb_profile", wraps=win.update_rgb_profile) as profile_update:
+        current_no = win.camera_frame_metadata["frame_no"]
+        wait_until(lambda: win.camera_frame_metadata["frame_no"] >= current_no + 3, app)
+        assert profile_update.call_count >= 1
+    win.camera_preview.click()
+    wait_until(lambda: win.camera_state == "idle", app)
