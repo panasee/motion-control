@@ -108,6 +108,34 @@ def test_session_serializes_sdk_and_bounds_mailbox_and_takes_fresh_single():
     assert backend.calls[-1][0] == "close"
 
 
+def test_session_uses_poll_latest_for_preview_and_poll_for_capture():
+    class LatestFakeCamera(FakeCamera):
+        def poll_latest(self):
+            self.record("poll_latest")
+            return FakeCamera.poll(self)
+
+    backend = LatestFakeCamera()
+    session = CameraSession(lambda: backend)
+    session.connect()
+    try:
+        wait_until(lambda: not session.events.empty())
+        session.request("preview")
+        wait_until(lambda: backend.number >= 3)
+        assert any(name == "poll_latest" for name, _ in backend.calls)
+        session.request("stop")
+        wait_until(lambda: not backend.active)
+        before_number = backend.number
+        calls_before = len(backend.calls)
+        session.request("capture")
+        wait_until(lambda: backend.number > before_number and not backend.active)
+        capture_calls = [name for name, _ in backend.calls[calls_before:]]
+        assert "poll" in capture_calls
+        assert "poll_latest" not in capture_calls
+    finally:
+        session.request("disconnect")
+        session.thread.join(3)
+
+
 @pytest.mark.parametrize("failure", ["open", "configure", "start", "poll"])
 def test_partial_failure_always_closes_and_reports(failure):
     backend = FakeCamera(fail=failure)

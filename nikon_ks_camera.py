@@ -17,6 +17,26 @@ from microscope_camera import CameraFrame
 from nikon_ks_bindings import Camera, Feature, Format, FrameSize, Image, Event, U8, U32
 
 RESTORE_IDS = (80, 81, 6, 18, 19, 82, 3, 4, 1)
+_CV2 = None
+
+
+def _optional_cv2():
+    global _CV2
+    if _CV2 is None:
+        try:
+            import cv2 as module
+        except ImportError:
+            _CV2 = False
+        else:
+            _CV2 = module
+    return _CV2 or None
+
+
+def _bgr_to_rgb(bgr):
+    cv2 = _optional_cv2()
+    if cv2 is not None:
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    return np.ascontiguousarray(bgr[:, :, ::-1])
 
 
 class NikonKsCamera:
@@ -28,6 +48,8 @@ class NikonKsCamera:
         self.settings = None
         self.buffer = None
         self.changed = False
+        self._configured = False
+        self.driver_skipped = 0
 
     def open(self):
         self.camera = Camera(self.path, {})
@@ -52,6 +74,7 @@ class NikonKsCamera:
             self.ranges[name] = values
         # Connecting reads only. Manual/free-run configuration happens explicitly
         # on Apply or at the first acquisition, and is restored on disconnect.
+        self._configured = False
         return self._read_settings()
 
     def _read_settings(self):
@@ -81,6 +104,7 @@ class NikonKsCamera:
         fmt = Feature.from_buffer_copy(self.original[80])
         fmt.value.data.format = Format(1, mode)
         self.changed = True  # also restore after partial SDK failure
+        self._configured = False
         self.camera.set_scalar(self.original[1], 2)
         self.camera.set_scalar(self.original[82], 0)
         self.camera.set_features([fmt, *scalars])
@@ -89,12 +113,14 @@ class NikonKsCamera:
             raise RuntimeError("相机格式 / 手动曝光读回不匹配")
         if (round(result["exposure_ms"] * 1000), round(result["gain"] * 100)) != tuple(f.value.data.u32 for f in scalars):
             raise RuntimeError("相机曝光 / 增益读回不匹配")
+        self._configured = True
         return result
 
     def start(self):
         if self.settings["color"] != 1 or self.settings["mode"] not in (1, 3):
             raise RuntimeError("请先应用全幅或平均采样 RGB24 模式。")
-        self.configure(self.settings["exposure_ms"], self.settings["gain"], self.settings["mode"])
+        if not self._configured or self.settings.get("exposure_auto"):
+            self.configure(self.settings["exposure_ms"], self.settings["gain"], self.settings["mode"])
         # STOP clears image buffers but the installed runtime can retain image
         # notifications. Drain those while stopped, before starting a new run.
         self._drain_image_events()
@@ -111,7 +137,7 @@ class NikonKsCamera:
         self.image.buffer_bytes = size.buffer_bytes
         self.buffer_bytes = size.buffer_bytes
         self.last_number = None
-        self.missing_ids = self.duplicates = self.received = 0
+        self.missing_ids = self.duplicates = self.received = self.driver_skipped = 0
         self.started = time.monotonic()
         self.camera.transfer = True
         self.camera.command("CAM_CMD_START_FRAMETRANSFER", U32(5))
@@ -126,13 +152,7 @@ class NikonKsCamera:
                 raise RuntimeError(f"CAM_EventPolling while stopped: {result}")
         raise RuntimeError("相机停止后的图像事件队列未能清空")
 
-    def poll(self):
-        event = Event()
-        result = self.camera.dll.CAM_EventPolling(self.camera.handle, None, 0, C.byref(event))
-        if result == -10:
-            return None
-        if result:
-            raise RuntimeError(f"CAM_EventPolling: {result}")
+    def _read_one_frame_buffer(self):
         remaining = U32()
         self.camera.call("CAM_GetImage", self.camera.handle, False, C.byref(self.image), C.byref(remaining))
         if (bytes(self.buffer[self.buffer_bytes:]) != b"\xA5" * 64 or
@@ -155,8 +175,36 @@ class NikonKsCamera:
         if not self.received:
             self.first_frame_time = now
         self.received += 1
+        return footer, width, height, number, now, remaining.value
+
+    def poll_latest(self):
+        return self.poll(newest=True)
+
+    def poll(self, *, newest=False):
+        event = Event()
+        result = self.camera.dll.CAM_EventPolling(self.camera.handle, None, 0, C.byref(event))
+        if result == -10:
+            return None
+        if result:
+            raise RuntimeError(f"CAM_EventPolling: {result}")
+        footer, width, height, number, now, remaining = self._read_one_frame_buffer()
+        if newest:
+            # Drain queued SDK buffers in strict 1:1 pairing with CAM_EventPolling
+            # so live preview always decodes the newest frame without leaving stale events.
+            for _ in range(16):
+                if remaining == 0:
+                    break
+                next_event = Event()
+                next_result = self.camera.dll.CAM_EventPolling(self.camera.handle, None, 0, C.byref(next_event))
+                if next_result == -10:
+                    break
+                if next_result:
+                    raise RuntimeError(f"CAM_EventPolling: {next_result}")
+                footer, width, height, number, now, remaining = self._read_one_frame_buffer()
+                self.driver_skipped += 1
+        device = self.settings["device"]
         bgr = np.ctypeslib.as_array(self.buffer)[:self.pixel_bytes].reshape(height, width, 3)
-        rgb = np.ascontiguousarray(bgr[:, :, ::-1])
+        rgb = _bgr_to_rgb(bgr)
         rgb.flags.writeable = False
         metadata = dict(backend="KsCam 2.1.2.3", device_serial=device["serial"],
                         width=width, height=height, pixel_format="RGB8", source_channel_order="BGR",
@@ -165,7 +213,7 @@ class NikonKsCamera:
                         gain=struct.unpack_from("<H", footer, 104)[0] / 100,
                         captured_at=datetime.now().astimezone().isoformat(),
                         received_frames=self.received, missing_frame_ids=self.missing_ids,
-                        duplicate_frame_ids=self.duplicates,
+                        duplicate_frame_ids=self.duplicates, driver_skipped=self.driver_skipped,
                         fps=(self.received - 1) / max(now - self.first_frame_time, 1e-9),
                         buffer_bytes=self.buffer_bytes, stride_bytes=width * 3)
         return CameraFrame(rgb, metadata)
@@ -195,5 +243,6 @@ class NikonKsCamera:
         except Exception as exc:
             errors.append(str(exc))
         self.camera = None
+        self._configured = False
         if errors:
             raise RuntimeError("; ".join(errors))

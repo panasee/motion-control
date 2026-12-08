@@ -4,13 +4,39 @@ No DLL or hardware is opened until connect(). Backends own SDK buffer conversion
 consumers receive an owned, contiguous RGB8 image, milliseconds and gain ratio.
 There are deliberately no motion-controller imports in this module.
 """
+from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
+import os
 from queue import Queue, Empty
 from threading import Thread, Lock, Event
 import time
 from typing import Protocol
 
 import numpy as np
+
+
+@contextmanager
+def _high_resolution_timer():
+    """Request 1 ms timer granularity on Windows so short poll waits don't sleep 15.6 ms."""
+    if os.name != "nt":
+        yield
+        return
+    enabled = False
+    winmm = None
+    try:
+        winmm = ctypes.windll.winmm
+        enabled = winmm.timeBeginPeriod(1) == 0
+    except Exception:
+        enabled = False
+    try:
+        yield
+    finally:
+        if enabled and winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except Exception:
+                pass
 
 
 @dataclass(frozen=True)
@@ -102,52 +128,54 @@ class CameraSession:
     def _run(self):
         backend = None
         streaming = single = False
-        try:
-            backend = self.factory()
-            settings = backend.open()
-            self._emit("ready", settings)
-            while not self._disconnect.is_set():
-                if self._stop.is_set():
-                    self._stop.clear()
-                    backend.stop()
-                    streaming = single = False
-                    self._emit("idle", None)
-                try:
-                    command, values = self.commands.get(timeout=0 if streaming else .02)
-                except Empty:
-                    command = None
-                if command == "configure":
-                    backend.stop()
-                    streaming = single = False
-                    self.clear_frame()
-                    settings = backend.configure(**values)
-                    self._emit("ready", settings)
-                elif command in ("preview", "capture"):
-                    backend.stop()
-                    self.clear_frame()
-                    backend.start()
-                    streaming, single = True, command == "capture"
-                    deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
-                    self._emit("capturing" if single else "streaming", None)
-                if streaming:
-                    frame = backend.poll()
-                    if frame is not None:
-                        self._publish(frame)
+        with _high_resolution_timer():
+            try:
+                backend = self.factory()
+                settings = backend.open()
+                self._emit("ready", settings)
+                while not self._disconnect.is_set():
+                    if self._stop.is_set():
+                        self._stop.clear()
+                        backend.stop()
+                        streaming = single = False
+                        self._emit("idle", None)
+                    try:
+                        command, values = self.commands.get(timeout=0 if streaming else .02)
+                    except Empty:
+                        command = None
+                    if command == "configure":
+                        backend.stop()
+                        streaming = single = False
+                        self.clear_frame()
+                        settings = backend.configure(**values)
+                        self._emit("ready", settings)
+                    elif command in ("preview", "capture"):
+                        backend.stop()
+                        self.clear_frame()
+                        backend.start()
+                        streaming, single = True, command == "capture"
                         deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
-                        if single:
-                            backend.stop()
-                            streaming = single = False
-                            self._emit("captured", frame.metadata)
-                    elif time.monotonic() > deadline:
-                        raise TimeoutError("相机取帧超时；请检查 USB 连接及设备占用。")
-                    else:
-                        self._disconnect.wait(.002)
-        except Exception as exc:
-            self._emit("error", str(exc))
-        finally:
-            if backend is not None:
-                try:
-                    backend.close()
-                except Exception as exc:
-                    self._emit("error", f"相机清理失败：{exc}")
-            self._emit("disconnected", None)
+                        self._emit("capturing" if single else "streaming", None)
+                    if streaming:
+                        poller = getattr(backend, "poll_latest", None) if not single else None
+                        frame = poller() if poller is not None else backend.poll()
+                        if frame is not None:
+                            self._publish(frame)
+                            deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
+                            if single:
+                                backend.stop()
+                                streaming = single = False
+                                self._emit("captured", frame.metadata)
+                        elif time.monotonic() > deadline:
+                            raise TimeoutError("相机取帧超时；请检查 USB 连接及设备占用。")
+                        else:
+                            self._disconnect.wait(.002)
+            except Exception as exc:
+                self._emit("error", str(exc))
+            finally:
+                if backend is not None:
+                    try:
+                        backend.close()
+                    except Exception as exc:
+                        self._emit("error", f"相机清理失败：{exc}")
+                self._emit("disconnected", None)
