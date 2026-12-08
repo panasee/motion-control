@@ -820,10 +820,10 @@ class MicroscopeWindow(QMainWindow):
                                        state not in ("connecting", "disconnecting"))
         self.camera_preview.setEnabled(idle or live)
         self.camera_preview.setText("停止预览" if live else "实时预览")
-        self.camera_capture.setEnabled(idle)
-        self.camera_apply.setEnabled(idle)
+        self.camera_capture.setEnabled(idle or live)
+        self.camera_apply.setEnabled(idle or live)
         for control in (self.exposure_box, self.gain_box, self.camera_mode):
-            control.setEnabled(idle or disconnected)
+            control.setEnabled(idle or live or disconnected)
         self.camera_save.setEnabled(self.camera_frame_metadata is not None and (idle or disconnected))
 
     def toggle_camera_connection(self):
@@ -836,15 +836,20 @@ class MicroscopeWindow(QMainWindow):
             self.camera_session.connect()
 
     def apply_camera_settings(self):
+        if self.camera_state not in ("idle", "streaming"):
+            return
+        self.exposure_box.interpretText()
+        self.gain_box.interpretText()
         mode = self.camera_mode.currentData()
         if (self.camera_settings and mode != self.camera_settings["mode"] and self.annotations and
                 QMessageBox.question(self, "更换采样模式", "新图像将清除标记并使旧标定失效，是否继续？",
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                      QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes):
             return
+        resume = self.camera_state == "streaming"
         self.set_camera_state("configuring")
         self.camera_session.request("configure", exposure_ms=self.exposure_box.value(),
-                                    gain=self.gain_box.value(), mode=mode)
+                                    gain=self.gain_box.value(), mode=mode, resume=resume)
 
     def toggle_camera_preview(self):
         if self.camera_state == "streaming":
@@ -854,7 +859,8 @@ class MicroscopeWindow(QMainWindow):
             self.start_camera_acquisition("preview")
 
     def start_camera_acquisition(self, command):
-        if not self.camera_settings or self.camera_state != "idle":
+        allowed = ("idle", "streaming") if command == "capture" else ("idle",)
+        if not self.camera_settings or self.camera_state not in allowed:
             return
         settings = self.camera_settings
         key = (settings["device"]["serial"], settings["mode"])

@@ -144,11 +144,17 @@ class CameraSession:
                     except Empty:
                         command = None
                     if command == "configure":
+                        resume = bool(values.pop("resume", False))
                         backend.stop()
                         streaming = single = False
                         self.clear_frame()
                         settings = backend.configure(**values)
                         self._emit("ready", settings)
+                        if resume and not self._stop.is_set() and not self._disconnect.is_set():
+                            backend.start()
+                            streaming, single = True, False
+                            deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
+                            self._emit("streaming", None)
                     elif command in ("preview", "capture"):
                         backend.stop()
                         self.clear_frame()

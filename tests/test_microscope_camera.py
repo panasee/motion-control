@@ -406,3 +406,31 @@ def test_event_driven_camera_updates_without_timer_and_skips_unselected_profile(
         assert profile_update.call_count >= 1
     win.camera_preview.click()
     wait_until(lambda: win.camera_state == "idle", app)
+
+
+def test_live_apply_resumes_preview_and_capture_works_directly_from_preview(window, app):
+    win, backend = window
+    connect(win, app, preview=True)
+    assert win.camera_apply.isEnabled()
+    assert win.camera_capture.isEnabled()
+    assert win.exposure_box.isEnabled()
+    assert win.gain_box.isEnabled()
+    assert win.camera_mode.isEnabled()
+
+    win.exposure_box.setValue(45)
+    win.gain_box.setValue(4)
+    win.camera_apply.click()
+    wait_until(lambda: win.camera_state == "streaming"
+               and win.camera_settings["exposure_ms"] == 45
+               and win.camera_frame_metadata is not None
+               and win.camera_frame_metadata["exposure_ms"] == 45, app)
+    assert win.camera_settings["gain"] == 4
+    assert win.camera_frame_metadata["gain"] == 4
+
+    # Capture directly from live preview without stopping first.
+    before = backend.number
+    win.camera_capture.click()
+    wait_until(lambda: win.camera_state == "idle"
+               and win.camera_frame_metadata["frame_no"] > before, app)
+    assert not backend.active
+    assert win.camera_save.isEnabled()
