@@ -28,10 +28,56 @@ def white_balance_gains(reference):
     return gains
 
 
+_CV2 = None
+
+
+def _optional_cv2():
+    """Lazily import cv2 only when actually processing pixels; preserve startup boundary."""
+    global _CV2
+    if _CV2 is None:
+        try:
+            import cv2 as module
+        except ImportError:
+            _CV2 = False
+        else:
+            _CV2 = module
+    return _CV2 or None
+
+
+def _apply_rgb8_lut(rgb, lut):
+    if rgb.size == 0:
+        return np.empty(rgb.shape, dtype=np.uint8)
+    src = rgb if rgb.flags.c_contiguous else np.ascontiguousarray(rgb)
+    cv2 = _optional_cv2()
+    if cv2 is not None:
+        return cv2.LUT(src, lut.reshape(256, 1, 3))
+    out = np.empty(src.shape, dtype=np.uint8)
+    lut0, lut1, lut2 = lut[:, 0].copy(), lut[:, 1].copy(), lut[:, 2].copy()
+    flat_in = src.reshape(-1, 3)
+    flat_out = out.reshape(-1, 3)
+    step = 65536
+    for start in range(0, len(flat_in), step):
+        src_chunk = flat_in[start:start + step]
+        dst_chunk = flat_out[start:start + step]
+        dst_chunk[:, 0] = lut0[src_chunk[:, 0]]
+        dst_chunk[:, 1] = lut1[src_chunk[:, 1]]
+        dst_chunk[:, 2] = lut2[src_chunk[:, 2]]
+    return out
+
+
 def balance_rgb8(rgb, gains):
     gains = np.asarray(gains, dtype=np.float64)
     if gains.shape != (3,) or not np.all(np.isfinite(gains)) or np.any(gains < 0.01) or np.any(gains > 16):
         raise ValueError("R/G/B 增益必须为 0.01–16 之间的有限数值。")
+    rgb = np.asarray(rgb)
+    if rgb.dtype == np.uint8 and rgb.ndim == 3 and rgb.shape[2] == 3:
+        if np.array_equal(gains, np.ones(3)):
+            return rgb.copy()
+        lut = np.clip(
+            np.rint(np.arange(256, dtype=np.float32)[:, None] * gains.astype(np.float32)),
+            0, 255,
+        ).astype(np.uint8)
+        return _apply_rgb8_lut(rgb, lut)
     return np.clip(np.rint(rgb.astype(np.float32) * gains.astype(np.float32)), 0, 255).astype(np.uint8)
 
 
