@@ -1,7 +1,8 @@
 """Offline camera contract/lifecycle regressions. No SDK or hardware is loaded."""
 import json
+import logging
 from pathlib import Path
-from threading import get_ident
+from threading import Event, get_ident
 import time
 from unittest.mock import patch
 
@@ -475,3 +476,170 @@ def test_fast_preview_uses_binned_live_full_capture_and_compensates_zoom(window,
     win.camera_fast_preview.setChecked(True)
     wait_until(lambda: win.camera_state == "streaming"
                and win.camera_frame_metadata["mode"] == 3, app)
+
+
+def test_delayed_start_during_full_capture_stays_transitional_and_blocks_preview(app, tmp_path):
+    start_entered = Event()
+    release_start = Event()
+    delay_next_start = False
+
+    class DelayedStartCamera(FakeCamera):
+        def start(self):
+            if delay_next_start:
+                start_entered.set()
+                assert release_start.wait(3)
+            super().start()
+
+    backend = DelayedStartCamera()
+    win = MicroscopeWindow(settings_path=tmp_path / "settings.json", camera_factory=lambda: backend)
+    win.show()
+    try:
+        win.camera_fast_preview.setChecked(True)
+        win.camera_connect.click()
+        wait_until(lambda: win.camera_state == "streaming"
+                   and win.camera_frame_metadata is not None
+                   and win.camera_frame_metadata["mode"] == 3, app)
+        assert (win.image.width(), win.image.height()) == (60, 40)
+
+        delay_next_start = True
+        win.camera_capture.click()
+        assert start_entered.wait(3)
+        # Drain the "settings" event emitted after mode=1 configure while start() is still blocked.
+        for _ in range(5):
+            app.processEvents()
+            win.poll_camera()
+            time.sleep(.005)
+        assert win.camera_state == "capturing"
+        assert not win.camera_save.isEnabled()
+        assert not win.camera_capture.isEnabled()
+        assert not win.camera_preview.isEnabled()
+        assert not win.camera_apply.isEnabled()
+        assert not win.camera_fast_preview.isEnabled()
+
+        # Even a programmatic preview trigger must be rejected during transitional capture.
+        win.camera_preview.click()
+        win.toggle_camera_preview()
+        assert win.camera_state == "capturing"
+
+        delay_next_start = False
+        release_start.set()
+        wait_until(lambda: win.camera_state == "idle", app)
+        assert win.camera_frame_metadata["mode"] == 1
+        assert (win.image.width(), win.image.height()) == (120, 80)
+        assert win.camera_save.isEnabled()
+        assert not backend.active
+
+        # Verify no stray preview replaces the full-resolution capture afterwards.
+        for _ in range(5):
+            app.processEvents()
+            time.sleep(.01)
+        assert win.camera_state == "idle"
+        assert win.camera_frame_metadata["mode"] == 1
+        assert (win.image.width(), win.image.height()) == (120, 80)
+    finally:
+        release_start.set()
+        win.camera_session.request("disconnect")
+        if win.camera_session.thread:
+            win.camera_session.thread.join(3)
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+def test_delayed_start_during_live_apply_stays_configuring(app, tmp_path):
+    start_entered = Event()
+    release_start = Event()
+    delay_next_start = False
+
+    class DelayedStartCamera(FakeCamera):
+        def start(self):
+            if delay_next_start:
+                start_entered.set()
+                assert release_start.wait(3)
+            super().start()
+
+    backend = DelayedStartCamera()
+    win = MicroscopeWindow(settings_path=tmp_path / "settings.json", camera_factory=lambda: backend)
+    win.show()
+    try:
+        connect(win, app, preview=True)
+        delay_next_start = True
+        win.exposure_box.setValue(45)
+        win.camera_apply.click()
+        assert start_entered.wait(3)
+        for _ in range(5):
+            app.processEvents()
+            win.poll_camera()
+            time.sleep(.005)
+        assert win.camera_state == "configuring"
+        assert not win.camera_save.isEnabled()
+        assert not win.camera_preview.isEnabled()
+        assert not win.camera_capture.isEnabled()
+
+        delay_next_start = False
+        release_start.set()
+        wait_until(lambda: win.camera_state == "streaming"
+                   and win.camera_frame_metadata["exposure_ms"] == 45, app)
+    finally:
+        release_start.set()
+        win.camera_session.request("disconnect")
+        if win.camera_session.thread:
+            win.camera_session.thread.join(3)
+        win.close()
+        win.deleteLater()
+        app.processEvents()
+
+
+def test_fast_preview_and_capture_preserve_pending_exposure_and_gain_edits(window, app):
+    win, backend = window
+    connect(win, app, preview=True)
+    assert win.camera_settings["mode"] == 1
+    assert win.exposure_box.value() == 20
+    assert win.gain_box.value() == 2
+
+    # Edit exposure and gain without clicking Apply, then enable fast preview.
+    win.exposure_box.setValue(45)
+    win.gain_box.setValue(4)
+    win.camera_fast_preview.setChecked(True)
+    wait_until(lambda: win.camera_state == "streaming"
+               and win.camera_frame_metadata["mode"] == 3, app)
+    assert win.camera_settings["exposure_ms"] == 20
+    assert win.camera_settings["gain"] == 2
+    assert win.exposure_box.value() == 45
+    assert win.gain_box.value() == 4
+    assert "未应用" in win.statusBar().currentMessage()
+
+    # Switching to full-frame capture also keeps pending edits intact.
+    win.camera_capture.click()
+    wait_until(lambda: win.camera_state == "idle"
+               and win.camera_frame_metadata["mode"] == 1, app)
+    assert win.exposure_box.value() == 45
+    assert win.gain_box.value() == 4
+
+    # Explicit Apply commits the pending values.
+    win.camera_apply.click()
+    wait_until(lambda: win.camera_state == "idle"
+               and win.camera_settings["exposure_ms"] == 45
+               and win.camera_settings["gain"] == 4, app)
+    assert win.exposure_box.value() == 45
+    assert win.gain_box.value() == 4
+
+
+def test_session_logs_unexpected_update_callback_exception_and_cleans_up(caplog):
+    backend = FakeCamera()
+
+    def failing_callback():
+        raise ValueError("unexpected callback boom")
+
+    session = CameraSession(lambda: backend, on_update=failing_callback)
+    with caplog.at_level(logging.ERROR, logger="microscope_camera"):
+        session.connect()
+        try:
+            wait_until(lambda: not session.events.empty())
+        finally:
+            session.request("disconnect")
+            session.thread.join(3)
+    assert not session.alive
+    assert backend.calls[-1][0] == "close"
+    assert "Camera update callback failed" in caplog.text
+    assert "unexpected callback boom" in caplog.text

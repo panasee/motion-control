@@ -7,6 +7,7 @@ There are deliberately no motion-controller imports in this module.
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
+import logging
 import os
 from queue import Queue, Empty
 from threading import Thread, Lock, Event
@@ -14,6 +15,8 @@ import time
 from typing import Protocol
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -79,7 +82,7 @@ class CameraSession:
             try:
                 callback()
             except Exception:
-                pass
+                logger.exception("Camera update callback failed")
 
     def _emit(self, event, data):
         self.events.put((event, data))
@@ -149,12 +152,19 @@ class CameraSession:
                         streaming = single = False
                         self.clear_frame()
                         settings = backend.configure(**values)
-                        self._emit("ready", settings)
                         if resume and not self._stop.is_set() and not self._disconnect.is_set():
+                            self._emit("settings", settings)
                             backend.start()
-                            streaming, single = True, False
-                            deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
-                            self._emit("streaming", None)
+                            if not self._stop.is_set() and not self._disconnect.is_set():
+                                streaming, single = True, False
+                                deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
+                                self._emit("streaming", None)
+                            else:
+                                backend.stop()
+                        elif not self._stop.is_set() and not self._disconnect.is_set():
+                            self._emit("ready", settings)
+                        else:
+                            self._emit("settings", settings)
                     elif command in ("preview", "capture"):
                         target_mode = values.get("mode")
                         backend.stop()
@@ -166,12 +176,15 @@ class CameraSession:
                                 gain=settings["gain"],
                                 mode=target_mode,
                             )
-                            self._emit("ready", settings)
+                            self._emit("settings", settings)
                         if not self._stop.is_set() and not self._disconnect.is_set():
                             backend.start()
-                            streaming, single = True, command == "capture"
-                            deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
-                            self._emit("capturing" if single else "streaming", None)
+                            if not self._stop.is_set() and not self._disconnect.is_set():
+                                streaming, single = True, command == "capture"
+                                deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
+                                self._emit("capturing" if single else "streaming", None)
+                            else:
+                                backend.stop()
                     if streaming:
                         poller = getattr(backend, "poll_latest", None) if not single else None
                         frame = poller() if poller is not None else backend.poll()

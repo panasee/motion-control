@@ -7,7 +7,7 @@ source pixels; physical measurements use the saved microscope calibration.
 import csv
 import json
 import os
-from math import hypot, isfinite
+from math import hypot, isclose, isfinite
 from pathlib import Path
 from queue import Empty
 from threading import Lock
@@ -427,6 +427,8 @@ class MicroscopeWindow(QMainWindow):
         self.camera_closing = False
         self.camera_frame_metadata = None
         self._camera_source_key = None
+        self._sync_camera_controls = False
+        self._camera_synced_values = {}
         self.annotation_defaults = {"color": "#ffcd59", "width": 2.0,
                                     "style": "SolidLine", "fill": 24}
         # Keep this workspace's light instrument panels independent of the
@@ -868,6 +870,7 @@ class MicroscopeWindow(QMainWindow):
             self.camera_fast_preview.blockSignals(False)
             self.camera_mode.setEnabled(controls_enabled)
             return
+        self._sync_camera_controls = False
         self.set_camera_state("configuring")
         self.camera_session.request("configure", exposure_ms=self.camera_settings["exposure_ms"],
                                     gain=self.camera_settings["gain"], mode=target, resume=True)
@@ -878,6 +881,7 @@ class MicroscopeWindow(QMainWindow):
             self.set_camera_state("disconnecting")
         else:
             self.camera_error = ""
+            self._sync_camera_controls = True
             self.set_camera_state("connecting")
             self.camera_session.connect()
 
@@ -896,6 +900,7 @@ class MicroscopeWindow(QMainWindow):
                                      QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes):
             return
         resume = self.camera_state == "streaming"
+        self._sync_camera_controls = True
         self.set_camera_state("configuring")
         self.camera_session.request("configure", exposure_ms=self.exposure_box.value(),
                                     gain=self.gain_box.value(), mode=mode, resume=resume)
@@ -919,6 +924,7 @@ class MicroscopeWindow(QMainWindow):
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
+        self._sync_camera_controls = False
         self.set_camera_state("capturing" if command == "capture" else "configuring")
         request_kwargs = {"mode": target_mode} if target_mode != settings["mode"] else {}
         self.camera_session.request(command, **request_kwargs)
@@ -931,7 +937,8 @@ class MicroscopeWindow(QMainWindow):
         try:
             self._camera_updated.emit()
         except RuntimeError:
-            pass
+            with self._camera_update_lock:
+                self._camera_update_pending = False
 
     def _handle_camera_update(self):
         with self._camera_update_lock:
@@ -941,6 +948,38 @@ class MicroscopeWindow(QMainWindow):
     def _has_selected_profile(self):
         item = self.selected_annotation()
         return item is not None and item.kind in ("line", "profile")
+
+    def _apply_camera_readback(self, data, *, sync_controls):
+        self.camera_settings = data
+        preserved_pending = False
+        # Readback replaces saved presets on connect and reflects quantized values on explicit apply;
+        # mode-only switches preserve pending exposure/gain edits.
+        for name, box in (("exposure_ms", self.exposure_box), ("gain", self.gain_box)):
+            box.interpretText()
+            synced = self._camera_synced_values.get(name)
+            has_pending = (
+                not sync_controls
+                and synced is not None
+                and not isclose(box.value(), synced, rel_tol=0.0, abs_tol=1e-9)
+            )
+            low, high, step = data["ranges"][name]
+            box.setRange(low, high)
+            box.setSingleStep(step)
+            if has_pending:
+                preserved_pending = True
+            else:
+                box.setValue(data[name])
+                self._camera_synced_values[name] = box.value()
+        self.camera_mode.clear()
+        for mode in data["modes"]:
+            label = "全幅" if mode["id"] == 1 else "平均采样"
+            self.camera_mode.addItem(f"{label} {mode['width']} × {mode['height']}", mode["id"])
+        self.camera_mode.setCurrentIndex(self.camera_mode.findData(data["mode"]))
+        exposure_mode = "自动" if data["exposure_auto"] else "手动"
+        self.camera_readback.setText(f"设备 {data['device']['serial']} · {exposure_mode}\n"
+                                    f"读回 {data['exposure_ms']:g} ms / {data['gain']:g} ×")
+        if preserved_pending:
+            self.statusBar().showMessage("已保留未应用的曝光/增益修改，点击“应用参数”生效。")
 
     def poll_camera(self):
         while True:
@@ -952,32 +991,29 @@ class MicroscopeWindow(QMainWindow):
                 self.image_state.clear()
                 self.camera_error = data
                 self.statusBar().showMessage(data)
-            elif event == "ready":
+            elif event in ("ready", "settings"):
                 if self.camera_closing or self.camera_state == "disconnecting":
                     continue
-                start_preview = self.camera_state == "connecting"
-                self.camera_settings = data
-                # Readback, not the old UI preset, is authoritative on connection.
-                for name, box in (("exposure_ms", self.exposure_box), ("gain", self.gain_box)):
-                    low, high, step = data["ranges"][name]
-                    box.setRange(low, high)
-                    box.setSingleStep(step)
-                    box.setValue(data[name])
-                self.camera_mode.clear()
-                for mode in data["modes"]:
-                    label = "全幅" if mode["id"] == 1 else "平均采样"
-                    self.camera_mode.addItem(f"{label} {mode['width']} × {mode['height']}", mode["id"])
-                self.camera_mode.setCurrentIndex(self.camera_mode.findData(data["mode"]))
-                exposure_mode = "自动" if data["exposure_auto"] else "手动"
-                self.camera_readback.setText(f"设备 {data['device']['serial']} · {exposure_mode}\n"
-                                            f"读回 {data['exposure_ms']:g} ms / {data['gain']:g} ×")
-                self.set_camera_state("idle")
-                if start_preview:
-                    self.start_camera_acquisition("preview")
+                start_preview = event == "ready" and self.camera_state == "connecting"
+                sync_controls = start_preview or self._sync_camera_controls
+                self._sync_camera_controls = False
+                self._apply_camera_readback(data, sync_controls=sync_controls)
+                if event == "ready":
+                    self.set_camera_state("idle")
+                    if start_preview:
+                        self.start_camera_acquisition("preview")
             elif event in ("idle", "captured"):
+                if self.camera_closing or self.camera_state == "disconnecting":
+                    continue
                 self.set_camera_state("idle")
-            elif event in ("streaming", "capturing", "disconnected"):
+            elif event in ("streaming", "capturing"):
+                if self.camera_closing or self.camera_state == "disconnecting":
+                    continue
                 self.set_camera_state(event)
+            elif event == "disconnected":
+                self._sync_camera_controls = False
+                self._camera_synced_values.clear()
+                self.set_camera_state("disconnected")
         frame = self.camera_session.take_frame()
         if frame is not None:
             self.show_camera_frame(frame)
