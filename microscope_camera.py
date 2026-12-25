@@ -4,13 +4,42 @@ No DLL or hardware is opened until connect(). Backends own SDK buffer conversion
 consumers receive an owned, contiguous RGB8 image, milliseconds and gain ratio.
 There are deliberately no motion-controller imports in this module.
 """
+from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
+import logging
+import os
 from queue import Queue, Empty
 from threading import Thread, Lock, Event
 import time
 from typing import Protocol
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _high_resolution_timer():
+    """Request 1 ms timer granularity on Windows so short poll waits don't sleep 15.6 ms."""
+    if os.name != "nt":
+        yield
+        return
+    enabled = False
+    winmm = None
+    try:
+        winmm = ctypes.windll.winmm
+        enabled = winmm.timeBeginPeriod(1) == 0
+    except Exception:
+        enabled = False
+    try:
+        yield
+    finally:
+        if enabled and winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except Exception:
+                pass
 
 
 @dataclass(frozen=True)
@@ -35,8 +64,9 @@ class CameraSession:
     or a queue of controls. The worker polls nonblocking, with an exposure-aware
     timeout. A backend error terminates the session and always attempts cleanup.
     """
-    def __init__(self, factory):
+    def __init__(self, factory, *, on_update=None):
         self.factory = factory
+        self._on_update = on_update
         self.events = Queue()
         self.commands = Queue(maxsize=8)
         self._lock = Lock()
@@ -45,6 +75,18 @@ class CameraSession:
         self._stop = Event()
         self.thread = None
         self.display_skipped = 0
+
+    def _notify(self):
+        callback = self._on_update
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                logger.exception("Camera update callback failed")
+
+    def _emit(self, event, data):
+        self.events.put((event, data))
+        self._notify()
 
     @property
     def alive(self):
@@ -84,56 +126,85 @@ class CameraSession:
             if self._latest is not None:
                 self.display_skipped += 1
             self._latest = frame
+        self._notify()
 
     def _run(self):
         backend = None
         streaming = single = False
-        try:
-            backend = self.factory()
-            settings = backend.open()
-            self.events.put(("ready", settings))
-            while not self._disconnect.is_set():
-                if self._stop.is_set():
-                    self._stop.clear()
-                    backend.stop()
-                    streaming = single = False
-                    self.events.put(("idle", None))
-                try:
-                    command, values = self.commands.get(timeout=0 if streaming else .02)
-                except Empty:
-                    command = None
-                if command == "configure":
-                    backend.stop()
-                    streaming = single = False
-                    self.clear_frame()
-                    settings = backend.configure(**values)
-                    self.events.put(("ready", settings))
-                elif command in ("preview", "capture"):
-                    backend.stop()
-                    self.clear_frame()
-                    backend.start()
-                    streaming, single = True, command == "capture"
-                    deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
-                    self.events.put(("capturing" if single else "streaming", None))
-                if streaming:
-                    frame = backend.poll()
-                    if frame is not None:
-                        self._publish(frame)
-                        deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
-                        if single:
-                            backend.stop()
-                            streaming = single = False
-                            self.events.put(("captured", frame.metadata))
-                    elif time.monotonic() > deadline:
-                        raise TimeoutError("相机取帧超时；请检查 USB 连接及设备占用。")
-                    else:
-                        self._disconnect.wait(.002)
-        except Exception as exc:
-            self.events.put(("error", str(exc)))
-        finally:
-            if backend is not None:
-                try:
-                    backend.close()
-                except Exception as exc:
-                    self.events.put(("error", f"相机清理失败：{exc}"))
-            self.events.put(("disconnected", None))
+        with _high_resolution_timer():
+            try:
+                backend = self.factory()
+                settings = backend.open()
+                self._emit("ready", settings)
+                while not self._disconnect.is_set():
+                    if self._stop.is_set():
+                        self._stop.clear()
+                        backend.stop()
+                        streaming = single = False
+                        self._emit("idle", None)
+                    try:
+                        command, values = self.commands.get(timeout=0 if streaming else .02)
+                    except Empty:
+                        command = None
+                    if command == "configure":
+                        resume = bool(values.pop("resume", False))
+                        backend.stop()
+                        streaming = single = False
+                        self.clear_frame()
+                        settings = backend.configure(**values)
+                        if resume and not self._stop.is_set() and not self._disconnect.is_set():
+                            self._emit("settings", settings)
+                            backend.start()
+                            if not self._stop.is_set() and not self._disconnect.is_set():
+                                streaming, single = True, False
+                                deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
+                                self._emit("streaming", None)
+                            else:
+                                backend.stop()
+                        elif not self._stop.is_set() and not self._disconnect.is_set():
+                            self._emit("ready", settings)
+                        else:
+                            self._emit("settings", settings)
+                    elif command in ("preview", "capture"):
+                        target_mode = values.get("mode")
+                        backend.stop()
+                        streaming = single = False
+                        self.clear_frame()
+                        if target_mode is not None and settings["mode"] != target_mode:
+                            settings = backend.configure(
+                                exposure_ms=settings["exposure_ms"],
+                                gain=settings["gain"],
+                                mode=target_mode,
+                            )
+                            self._emit("settings", settings)
+                        if not self._stop.is_set() and not self._disconnect.is_set():
+                            backend.start()
+                            if not self._stop.is_set() and not self._disconnect.is_set():
+                                streaming, single = True, command == "capture"
+                                deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
+                                self._emit("capturing" if single else "streaming", None)
+                            else:
+                                backend.stop()
+                    if streaming:
+                        poller = getattr(backend, "poll_latest", None) if not single else None
+                        frame = poller() if poller is not None else backend.poll()
+                        if frame is not None:
+                            self._publish(frame)
+                            deadline = time.monotonic() + max(5, settings["exposure_ms"] / 1000 + 3)
+                            if single:
+                                backend.stop()
+                                streaming = single = False
+                                self._emit("captured", frame.metadata)
+                        elif time.monotonic() > deadline:
+                            raise TimeoutError("相机取帧超时；请检查 USB 连接及设备占用。")
+                        else:
+                            self._disconnect.wait(.002)
+            except Exception as exc:
+                self._emit("error", str(exc))
+            finally:
+                if backend is not None:
+                    try:
+                        backend.close()
+                    except Exception as exc:
+                        self._emit("error", f"相机清理失败：{exc}")
+                self._emit("disconnected", None)

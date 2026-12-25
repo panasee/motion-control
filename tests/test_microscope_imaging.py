@@ -1,8 +1,10 @@
 """Numerical checks for source-pixel RGB profiles and software white balance."""
 
 import unittest
+from unittest.mock import patch
 import numpy as np
 from PyQt6.QtGui import QColor, QImage
+import microscope_imaging
 from microscope_imaging import image_rgb8, sample_rgb_path, white_balance_gains, balance_rgb8
 
 
@@ -54,6 +56,27 @@ class ImagingTests(unittest.TestCase):
         for gains in [[0, 1, 1], [1, 1], [1, float("nan"), 1], [17, 1, 1]]:
             with self.assertRaises(ValueError):
                 balance_rgb8(rgb, gains)
+
+    def test_lut_balance_matches_float_reference_across_all_byte_values_and_fallback(self):
+        values = np.arange(256, dtype=np.uint8)
+        rgb = np.stack([values, values[::-1], np.roll(values, 37)], axis=-1).reshape(16, 16, 3)
+        gains = np.array([1.375, 0.625, 2.5], dtype=np.float64)
+        expected = np.clip(
+            np.rint(rgb.astype(np.float32) * gains.astype(np.float32)),
+            0, 255,
+        ).astype(np.uint8)
+        np.testing.assert_array_equal(balance_rgb8(rgb, gains), expected)
+        with patch.object(microscope_imaging, "_optional_cv2", return_value=None):
+            np.testing.assert_array_equal(balance_rgb8(rgb, gains), expected)
+            # Non-contiguous views and empty arrays must also work on the NumPy path.
+            strided = rgb[::2, ::2]
+            np.testing.assert_array_equal(balance_rgb8(strided, gains), expected[::2, ::2])
+            np.testing.assert_array_equal(balance_rgb8(np.empty((0, 0, 3), dtype=np.uint8), gains),
+                                          np.empty((0, 0, 3), dtype=np.uint8))
+        identity = balance_rgb8(rgb, [1, 1, 1])
+        np.testing.assert_array_equal(identity, rgb)
+        identity[0, 0, 0] ^= 1
+        self.assertNotEqual(identity[0, 0, 0], rgb[0, 0, 0])
 
 
 if __name__ == "__main__":

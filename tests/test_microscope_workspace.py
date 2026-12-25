@@ -318,6 +318,7 @@ class MicroscopeWorkspaceTests(unittest.TestCase):
         window = self.window
         window.exposure_box.setValue(123.45)
         window.gain_box.setValue(2.3)
+        window.camera_fast_preview.setChecked(True)
         window.motion_speed_box.setValue(0.432)
         window.motion.axis_speeds[2].setValue(0.023)
         window.motion.axis_speeds[5].setValue(0.005)
@@ -356,6 +357,7 @@ window = MicroscopeWindow(settings_path=sys.argv[1])
 assert not window._settings_load_failed
 assert window.exposure_box.value() == 123.45
 assert window.gain_box.value() == 2.3
+assert window.camera_fast_preview.isChecked()
 assert window.motion_speed_box.value() == 0.432
 assert [box.value() for box in window.motion.axis_speeds] == [.432, .432, .023, .432, .432, .005]
 assert window.motion.connection_settings() == {"transport": 1, "host": "192.168.2.25",
@@ -419,12 +421,14 @@ assert window.microns_per_pixel == 0.25
     def test_legacy_settings_initialize_axes_from_shared_speed(self):
         settings = self.window.settings_snapshot()
         settings["motion_speed"] = .321
+        del settings["camera_fast_preview"]
         del settings["motion_connection"]
         del settings["motion_axis_speeds"]
         self.settings_path.write_text(json.dumps(settings), encoding="utf-8")
         restored = MicroscopeWindow()
         try:
             self.assertFalse(restored._settings_load_failed)
+            self.assertFalse(restored.camera_fast_preview.isChecked())
             self.assertEqual([box.value() for box in restored.motion.axis_speeds], [.321] * 6)
             self.assertEqual(restored.motion.host.text(), "192.168.0.7")
             self.assertFalse(restored.motion.connected)
@@ -436,6 +440,7 @@ assert window.microns_per_pixel == 0.25
         valid = self.window.settings_snapshot()
         bad_gain = dict(valid, gain=-1)
         bad_bool = dict(valid, edit_nodes="false")
+        bad_fast_preview = dict(valid, camera_fast_preview="true")
         bad_wb = dict(valid, white_balance=[1, 0, 1])
         bad_edge = [dict(valid, edge_detection=value) for value in (
             None, dict(valid["edge_detection"], max_dimension=999),
@@ -449,7 +454,8 @@ assert window.microns_per_pixel == 0.25
             dict(valid["motion_connection"], transport=True),
             dict(valid["motion_connection"], baud="invalid"),
         )]
-        for content in ["{bad json", json.dumps(bad_gain), json.dumps(bad_bool), json.dumps(bad_wb),
+        for content in ["{bad json", json.dumps(bad_gain), json.dumps(bad_bool),
+                        json.dumps(bad_fast_preview), json.dumps(bad_wb),
                         *(json.dumps(value) for value in bad_edge + bad_motion)]:
             with self.subTest(content=content):
                 self.settings_path.write_text(content, encoding="utf-8")

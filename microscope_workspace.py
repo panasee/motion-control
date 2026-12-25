@@ -7,15 +7,16 @@ source pixels; physical measurements use the saved microscope calibration.
 import csv
 import json
 import os
-from math import hypot, isfinite
+from math import hypot, isclose, isfinite
 from pathlib import Path
 from queue import Empty
+from threading import Lock
 import numpy as np
 
 from PyQt6.QtCore import QByteArray, QIODevice, QPointF, QRectF, QSaveFile, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QAction, QActionGroup, QBrush, QColor, QIcon, QImage, QImageReader,
-    QPainter, QPainterPath, QPainterPathStroker, QPalette, QPen, QPixmap, QPolygonF,
+    QPainter, QPainterPath, QPainterPathStroker, QPalette, QPen, QPixmap, QPolygonF, QTransform,
 )
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDockWidget,
@@ -400,6 +401,8 @@ def tool_icon(tool):
 class MicroscopeWindow(QMainWindow):
     """Microscope-owned top-level window; SDK loads only on explicit connection."""
 
+    _camera_updated = pyqtSignal()
+
     @staticmethod
     def default_settings_path():
         return application_settings_path()
@@ -414,13 +417,18 @@ class MicroscopeWindow(QMainWindow):
         self._settings_load_failed = False
         self.stack_designer = None
         self.image_state = image_state if image_state is not None else CameraImageState()
-        self.camera_session = CameraSession(camera_factory)
+        self._camera_update_lock = Lock()
+        self._camera_update_pending = False
+        self._camera_updated.connect(self._handle_camera_update, Qt.ConnectionType.QueuedConnection)
+        self.camera_session = CameraSession(camera_factory, on_update=self._schedule_camera_update)
         self.camera_state = "disconnected"
         self.camera_settings = None
         self.camera_error = ""
         self.camera_closing = False
         self.camera_frame_metadata = None
         self._camera_source_key = None
+        self._sync_camera_controls = False
+        self._camera_synced_values = {}
         self.annotation_defaults = {"color": "#ffcd59", "width": 2.0,
                                     "style": "SolidLine", "fill": 24}
         # Keep this workspace's light instrument panels independent of the
@@ -505,7 +513,9 @@ class MicroscopeWindow(QMainWindow):
         self.motion.status_changed.connect(lambda state: self.motion_status.setText(f"Onway {state}"))
         self.motion.ready_to_close.connect(self.close)
         self.camera_timer = QTimer(self)
-        self.camera_timer.setInterval(67)
+        # Frames/events wake the UI immediately via _camera_updated; keep a
+        # low-frequency fallback timer for shutdown/test edge cases.
+        self.camera_timer.setInterval(100)
         self.camera_timer.timeout.connect(self.poll_camera)
         self.camera_timer.start()
         self.view.cursor_moved.connect(self.update_cursor)
@@ -526,6 +536,7 @@ class MicroscopeWindow(QMainWindow):
         return {
             "version": 1,
             "exposure_ms": self.exposure_box.value(), "gain": self.gain_box.value(),
+            "camera_fast_preview": self.camera_fast_preview.isChecked(),
             "motion_speed": self.motion_speed_box.value(),
             "motion_connection": self.motion.connection_settings(),
             "motion_axis_speeds": [box.value() for box in self.motion.axis_speeds],
@@ -554,6 +565,9 @@ class MicroscopeWindow(QMainWindow):
                          ("motion_speed", self.motion_speed_box)]:
             number(data[key], box.minimum(), box.maximum())
         # Legacy settings only stored a shared speed; initialize all axes from it.
+        fast_preview = data.get("camera_fast_preview", False)
+        if type(fast_preview) is not bool:
+            raise ValueError("快速预览设置无效。")
         axis_speeds = data.get("motion_axis_speeds", [data["motion_speed"]] * 6)
         if not isinstance(axis_speeds, list) or len(axis_speeds) != 6:
             raise ValueError("点动速度必须包含六个轴的数值。")
@@ -602,6 +616,7 @@ class MicroscopeWindow(QMainWindow):
             raise ValueError("窗口布局数据无效。")
         self.exposure_box.setValue(data["exposure_ms"])
         self.gain_box.setValue(data["gain"])
+        self.camera_fast_preview.setChecked(fast_preview)
         self.motion_speed_box.setValue(data["motion_speed"])
         self.motion.restore_connection_settings(connection)
         for box, value in zip(self.motion.axis_speeds, axis_speeds):
@@ -736,6 +751,13 @@ class MicroscopeWindow(QMainWindow):
         self.camera_mode.addItem("平均采样 1440 × 1024", 3)
         form.addRow("采样", self.camera_mode)
         layout.addLayout(form)
+        self.camera_fast_preview = QCheckBox("快速预览（平均采样预览，全幅拍摄）")
+        self.camera_fast_preview.setToolTip(
+            "参考 NIS-Elements Fast/Quality 模式：实时预览使用 2×2 平均采样（更高帧率），"
+            "拍摄单帧自动切回全幅并保持当前视野比例。"
+        )
+        self.camera_fast_preview.toggled.connect(self.toggle_fast_preview)
+        layout.addWidget(self.camera_fast_preview)
         self.camera_apply = QPushButton("应用参数（手动曝光）")
         self.camera_apply.setEnabled(False)
         self.camera_apply.clicked.connect(self.apply_camera_settings)
@@ -812,11 +834,46 @@ class MicroscopeWindow(QMainWindow):
                                        state not in ("connecting", "disconnecting"))
         self.camera_preview.setEnabled(idle or live)
         self.camera_preview.setText("停止预览" if live else "实时预览")
-        self.camera_capture.setEnabled(idle)
-        self.camera_apply.setEnabled(idle)
-        for control in (self.exposure_box, self.gain_box, self.camera_mode):
-            control.setEnabled(idle or disconnected)
+        self.camera_capture.setEnabled(idle or live)
+        self.camera_apply.setEnabled(idle or live)
+        controls_enabled = idle or live or disconnected
+        self.camera_fast_preview.setEnabled(controls_enabled)
+        for control in (self.exposure_box, self.gain_box):
+            control.setEnabled(controls_enabled)
+        self.camera_mode.setEnabled(controls_enabled and not self.camera_fast_preview.isChecked())
         self.camera_save.setEnabled(self.camera_frame_metadata is not None and (idle or disconnected))
+
+    def _acquisition_mode(self, command):
+        if not self.camera_settings:
+            return None
+        available = {m["id"] for m in self.camera_settings.get("modes", ())}
+        if self.camera_fast_preview.isChecked():
+            preferred = 3 if command == "preview" else 1
+            if preferred in available:
+                return preferred
+        return self.camera_settings["mode"]
+
+    def toggle_fast_preview(self, checked):
+        controls_enabled = self.camera_state in ("idle", "streaming", "disconnected")
+        self.camera_mode.setEnabled(controls_enabled and not checked)
+        if not checked or self.camera_state != "streaming" or not self.camera_settings:
+            return
+        target = self._acquisition_mode("preview")
+        if target is None or target == self.camera_settings["mode"]:
+            return
+        if (self.annotations and
+                QMessageBox.question(self, "更换采样模式", "新图像将清除标记并使旧标定失效，是否继续？",
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes):
+            self.camera_fast_preview.blockSignals(True)
+            self.camera_fast_preview.setChecked(False)
+            self.camera_fast_preview.blockSignals(False)
+            self.camera_mode.setEnabled(controls_enabled)
+            return
+        self._sync_camera_controls = False
+        self.set_camera_state("configuring")
+        self.camera_session.request("configure", exposure_ms=self.camera_settings["exposure_ms"],
+                                    gain=self.camera_settings["gain"], mode=target, resume=True)
 
     def toggle_camera_connection(self):
         if self.camera_session.alive:
@@ -824,19 +881,29 @@ class MicroscopeWindow(QMainWindow):
             self.set_camera_state("disconnecting")
         else:
             self.camera_error = ""
+            self._sync_camera_controls = True
             self.set_camera_state("connecting")
             self.camera_session.connect()
 
     def apply_camera_settings(self):
-        mode = self.camera_mode.currentData()
+        if self.camera_state not in ("idle", "streaming"):
+            return
+        self.exposure_box.interpretText()
+        self.gain_box.interpretText()
+        if self.camera_fast_preview.isChecked() and self.camera_settings:
+            mode = self._acquisition_mode("preview") if self.camera_state == "streaming" else self.camera_settings["mode"]
+        else:
+            mode = self.camera_mode.currentData()
         if (self.camera_settings and mode != self.camera_settings["mode"] and self.annotations and
                 QMessageBox.question(self, "更换采样模式", "新图像将清除标记并使旧标定失效，是否继续？",
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                      QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes):
             return
+        resume = self.camera_state == "streaming"
+        self._sync_camera_controls = True
         self.set_camera_state("configuring")
         self.camera_session.request("configure", exposure_ms=self.exposure_box.value(),
-                                    gain=self.gain_box.value(), mode=mode)
+                                    gain=self.gain_box.value(), mode=mode, resume=resume)
 
     def toggle_camera_preview(self):
         if self.camera_state == "streaming":
@@ -846,17 +913,73 @@ class MicroscopeWindow(QMainWindow):
             self.start_camera_acquisition("preview")
 
     def start_camera_acquisition(self, command):
-        if not self.camera_settings or self.camera_state != "idle":
+        allowed = ("idle", "streaming") if command == "capture" else ("idle",)
+        if not self.camera_settings or self.camera_state not in allowed:
             return
         settings = self.camera_settings
-        key = (settings["device"]["serial"], settings["mode"])
+        target_mode = self._acquisition_mode(command)
+        key = (settings["device"]["serial"], target_mode)
         if self._camera_source_key != key and self.annotations:
             if QMessageBox.question(self, "切换到相机图像", "新图像将清除标记并使旧标定失效，是否继续？",
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
+        self._sync_camera_controls = False
         self.set_camera_state("capturing" if command == "capture" else "configuring")
-        self.camera_session.request(command)
+        request_kwargs = {"mode": target_mode} if target_mode != settings["mode"] else {}
+        self.camera_session.request(command, **request_kwargs)
+
+    def _schedule_camera_update(self):
+        with self._camera_update_lock:
+            if self._camera_update_pending:
+                return
+            self._camera_update_pending = True
+        try:
+            self._camera_updated.emit()
+        except RuntimeError:
+            with self._camera_update_lock:
+                self._camera_update_pending = False
+
+    def _handle_camera_update(self):
+        with self._camera_update_lock:
+            self._camera_update_pending = False
+        self.poll_camera()
+
+    def _has_selected_profile(self):
+        item = self.selected_annotation()
+        return item is not None and item.kind in ("line", "profile")
+
+    def _apply_camera_readback(self, data, *, sync_controls):
+        self.camera_settings = data
+        preserved_pending = False
+        # Readback replaces saved presets on connect and reflects quantized values on explicit apply;
+        # mode-only switches preserve pending exposure/gain edits.
+        for name, box in (("exposure_ms", self.exposure_box), ("gain", self.gain_box)):
+            box.interpretText()
+            synced = self._camera_synced_values.get(name)
+            has_pending = (
+                not sync_controls
+                and synced is not None
+                and not isclose(box.value(), synced, rel_tol=0.0, abs_tol=1e-9)
+            )
+            low, high, step = data["ranges"][name]
+            box.setRange(low, high)
+            box.setSingleStep(step)
+            if has_pending:
+                preserved_pending = True
+            else:
+                box.setValue(data[name])
+                self._camera_synced_values[name] = box.value()
+        self.camera_mode.clear()
+        for mode in data["modes"]:
+            label = "全幅" if mode["id"] == 1 else "平均采样"
+            self.camera_mode.addItem(f"{label} {mode['width']} × {mode['height']}", mode["id"])
+        self.camera_mode.setCurrentIndex(self.camera_mode.findData(data["mode"]))
+        exposure_mode = "自动" if data["exposure_auto"] else "手动"
+        self.camera_readback.setText(f"设备 {data['device']['serial']} · {exposure_mode}\n"
+                                    f"读回 {data['exposure_ms']:g} ms / {data['gain']:g} ×")
+        if preserved_pending:
+            self.statusBar().showMessage("已保留未应用的曝光/增益修改，点击“应用参数”生效。")
 
     def poll_camera(self):
         while True:
@@ -868,32 +991,29 @@ class MicroscopeWindow(QMainWindow):
                 self.image_state.clear()
                 self.camera_error = data
                 self.statusBar().showMessage(data)
-            elif event == "ready":
+            elif event in ("ready", "settings"):
                 if self.camera_closing or self.camera_state == "disconnecting":
                     continue
-                start_preview = self.camera_state == "connecting"
-                self.camera_settings = data
-                # Readback, not the old UI preset, is authoritative on connection.
-                for name, box in (("exposure_ms", self.exposure_box), ("gain", self.gain_box)):
-                    low, high, step = data["ranges"][name]
-                    box.setRange(low, high)
-                    box.setSingleStep(step)
-                    box.setValue(data[name])
-                self.camera_mode.clear()
-                for mode in data["modes"]:
-                    label = "全幅" if mode["id"] == 1 else "平均采样"
-                    self.camera_mode.addItem(f"{label} {mode['width']} × {mode['height']}", mode["id"])
-                self.camera_mode.setCurrentIndex(self.camera_mode.findData(data["mode"]))
-                exposure_mode = "自动" if data["exposure_auto"] else "手动"
-                self.camera_readback.setText(f"设备 {data['device']['serial']} · {exposure_mode}\n"
-                                            f"读回 {data['exposure_ms']:g} ms / {data['gain']:g} ×")
-                self.set_camera_state("idle")
-                if start_preview:
-                    self.start_camera_acquisition("preview")
+                start_preview = event == "ready" and self.camera_state == "connecting"
+                sync_controls = start_preview or self._sync_camera_controls
+                self._sync_camera_controls = False
+                self._apply_camera_readback(data, sync_controls=sync_controls)
+                if event == "ready":
+                    self.set_camera_state("idle")
+                    if start_preview:
+                        self.start_camera_acquisition("preview")
             elif event in ("idle", "captured"):
+                if self.camera_closing or self.camera_state == "disconnecting":
+                    continue
                 self.set_camera_state("idle")
-            elif event in ("streaming", "capturing", "disconnected"):
+            elif event in ("streaming", "capturing"):
+                if self.camera_closing or self.camera_state == "disconnecting":
+                    continue
                 self.set_camera_state(event)
+            elif event == "disconnected":
+                self._sync_camera_controls = False
+                self._camera_synced_values.clear()
+                self.set_camera_state("disconnected")
         frame = self.camera_session.take_frame()
         if frame is not None:
             self.show_camera_frame(frame)
@@ -910,14 +1030,35 @@ class MicroscopeWindow(QMainWindow):
         image = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format.Format_RGB888).copy()
         key = (meta["device_serial"], meta["mode"])
         if self._camera_source_key != key or self.image.size() != image.size():
+            # Modes 1 (full) and 3 (2x2 average) cover the same sensor FOV; preserve
+            # on-screen zoom and framing center when switching between them.
+            preserve_fov = (
+                self._camera_source_key is not None
+                and self._camera_source_key[0] == meta["device_serial"]
+                and self._camera_source_key[1] in (1, 3)
+                and meta["mode"] in (1, 3)
+                and self.image.width() > 0
+                and self.image.height() > 0
+            )
+            if preserve_fov:
+                old_w, old_h = self.image.width(), self.image.height()
+                old_transform = QTransform(self.view.transform())
+                old_center = self.view.mapToScene(self.view.viewport().rect().center())
             self.set_calibration(None)
-            self.load_image(image, "Nikon DS-Fi3")
+            self.load_image(image, "Nikon DS-Fi3", source_rgb=rgb)
             self._camera_source_key = key
+            if preserve_fov:
+                compensated = QTransform(old_transform)
+                compensated.scale(old_w / width, old_h / height)
+                self.view.setTransform(compensated)
+                self.view.centerOn(QPointF(old_center.x() * width / old_w, old_center.y() * height / old_h))
+                self.view.zoom_changed.emit(self.view.transform().m11())
         else:
             # Keep graphics item, view transform, selection and annotation nodes.
             self.image = image
             self.source_rgb = rgb
-            self.set_white_balance(self.wb_gains)
+            self._refresh_display_image(update_controls=False,
+                                        update_profile=self._has_selected_profile())
         self.camera_frame_metadata = meta.copy()
         if self.camera_state not in ("connecting", "disconnecting", "disconnected") and not self.camera_error:
             self.image_state.publish(image, meta)
@@ -1256,7 +1397,7 @@ class MicroscopeWindow(QMainWindow):
             return
         self.load_image(image, Path(path).name)
 
-    def load_image(self, image, name):
+    def load_image(self, image, name, *, source_rgb=None):
         if image.isNull():
             raise ValueError("图像为空。")
         self.image_state.clear()
@@ -1268,16 +1409,16 @@ class MicroscopeWindow(QMainWindow):
         self.annotations.clear()
         self.scene.clear()
         self.scene.blockSignals(False)
-        self.image = image.copy()
+        self.image = QImage(image) if source_rgb is not None else image.copy()
         self.image.setDevicePixelRatio(1)
-        self.source_rgb = image_rgb8(self.image)
-        self.balanced_rgb = self.source_rgb.copy()
-        self.display_image = self.image.copy()
+        self.source_rgb = source_rgb if source_rgb is not None else image_rgb8(self.image)
+        self.balanced_rgb = self.source_rgb
+        self.display_image = QImage(self.image)
         self.wb_group.setEnabled(True)
-        self.image_item = self.scene.addPixmap(QPixmap.fromImage(self.image))
+        self.image_item = self.scene.addPixmap(QPixmap())
         self.image_item.setZValue(-100)
         self.image_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
-        self.set_white_balance(self.wb_gains)
+        self._refresh_display_image(update_controls=True, update_profile=False)
         self.view.image_rect = QRectF(0, 0, image.width(), image.height())
         self.scene.setSceneRect(self.view.image_rect)
         self.image_title.setText(f"  {name}    |    {image.width()} × {image.height()} px")
@@ -1380,26 +1521,36 @@ class MicroscopeWindow(QMainWindow):
                                        f"  {microns_per_pixel:g} µm / px  ")
         self.refresh_measurements()
 
-    def set_white_balance(self, gains):
-        if self.source_rgb is None:
-            raise ValueError("请先打开图像。")
-        # Identity white balance needs no per-pixel allocation on every live frame.
-        balanced = (self.source_rgb if np.array_equal(np.asarray(gains), np.ones(3))
-                    else balance_rgb8(self.source_rgb, gains))
-        self.wb_gains = np.asarray(gains, dtype=float).copy()
-        self.balanced_rgb = balanced
-        if np.array_equal(self.wb_gains, np.ones(3)):
-            self.display_image = self.image.copy()
+    def _refresh_display_image(self, *, update_controls=True, update_profile=True):
+        identity = np.array_equal(self.wb_gains, np.ones(3))
+        if identity:
+            self.balanced_rgb = self.source_rgb
+            # Implicit sharing avoids a full-frame deep copy on every live frame.
+            self.display_image = QImage(self.image)
         else:
+            balanced = balance_rgb8(self.source_rgb, self.wb_gains)
+            self.balanced_rgb = balanced
             height, width, _ = balanced.shape
             self.display_image = QImage(balanced.data, width, height, balanced.strides[0],
                                         QImage.Format.Format_RGB888).copy()
         self.image_item.setPixmap(QPixmap.fromImage(self.display_image))
-        for box, gain in zip(self.wb_boxes, self.wb_gains):
-            box.blockSignals(True)
-            box.setValue(float(gain))
-            box.blockSignals(False)
-        self.update_rgb_profile()
+        if update_controls:
+            for box, gain in zip(self.wb_boxes, self.wb_gains):
+                box.blockSignals(True)
+                box.setValue(float(gain))
+                box.blockSignals(False)
+        if update_profile:
+            self.update_rgb_profile()
+
+    def set_white_balance(self, gains):
+        if self.source_rgb is None:
+            raise ValueError("请先打开图像。")
+        gains = np.asarray(gains, dtype=float)
+        if not np.array_equal(gains, np.ones(3)):
+            # Validate gains explicitly even when updating cached values.
+            balance_rgb8(np.empty((0, 0, 3), dtype=np.uint8), gains)
+        self.wb_gains = gains.copy()
+        self._refresh_display_image(update_controls=True, update_profile=True)
 
     def manual_white_balance(self, *_):
         self.set_white_balance([box.value() for box in self.wb_boxes])
